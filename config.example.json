@@ -1,0 +1,18 @@
+{
+  "anthropic": {
+    "api_key": "YOUR_ANTHROPIC_API_KEY",
+    "model": "claude-haiku-4-5-20251001"
+  },
+  "defaults": {
+    "subreddits": ["startups", "SideProject", "SaaS", "Entrepreneur"],
+    "keywords": [
+      "frustrated", "annoying", "hate", "wish there was",
+      "waste of time", "broken", "terrible", "struggling with",
+      "can't believe", "why is it so hard", "fed up", "painful",
+      "nightmare", "ridiculous", "unacceptable", "dealbreaker"
+    ],
+    "posts_per_subreddit": 50,
+    "vader_threshold": -0.3,
+    "time_filter": "week"
+  }
+}

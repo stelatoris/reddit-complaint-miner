@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Reddit Complaint Miner</title>
+  <script src="https://cdn.jsdelivr.net/npm/marked@13.0.3/marked.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f0f0f;
+      --surface: #1a1a1a;
+      --surface2: #242424;
+      --border: #333;
+      --text: #e0e0e0;
+      --text-dim: #888;
+      --accent: #ff6b35;
+      --accent-dim: #ff6b3533;
+      --green: #4caf50;
+      --red: #ef5350;
+      --blue: #42a5f5;
+      --radius: 8px;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 2rem 1.5rem;
+    }
+
+    header {
+      display: flex;
+      align-items: baseline;
+      gap: 1rem;
+      margin-bottom: 2rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1rem;
+    }
+
+    header h1 {
+      font-size: 1.4rem;
+      font-weight: 600;
+      color: var(--accent);
+    }
+
+    header span {
+      font-size: 0.85rem;
+      color: var(--text-dim);
+    }
+
+    /* --- Config Panel --- */
+    .config-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .config-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+    }
+
+    .config-grid .full-width {
+      grid-column: 1 / -1;
+    }
+
+    label {
+      display: block;
+      font-size: 0.8rem;
+      color: var(--text-dim);
+      margin-bottom: 0.3rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    input, textarea, select {
+      width: 100%;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      padding: 0.5rem 0.75rem;
+      font-size: 0.9rem;
+      font-family: inherit;
+    }
+
+    input:focus, textarea:focus, select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    textarea { resize: vertical; min-height: 60px; }
+
+    .controls {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+      margin-top: 1rem;
+    }
+
+    button {
+      font-family: inherit;
+      font-size: 0.9rem;
+      cursor: pointer;
+      border: none;
+      border-radius: 4px;
+      padding: 0.6rem 1.5rem;
+      font-weight: 500;
+      transition: opacity 0.15s;
+    }
+
+    button:hover { opacity: 0.85; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+    }
+
+    .btn-secondary {
+      background: var(--surface2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    /* --- Status --- */
+    .status {
+      font-size: 0.85rem;
+      color: var(--text-dim);
+    }
+
+    .status.running { color: var(--accent); }
+    .status.done { color: var(--green); }
+    .status.error { color: var(--red); }
+
+    /* --- Stats Bar --- */
+    .stats-bar {
+      display: flex;
+      gap: 1.5rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem 1.5rem;
+      margin-bottom: 1.5rem;
+      font-size: 0.85rem;
+    }
+
+    .stat-item strong {
+      color: var(--accent);
+      font-size: 1.2rem;
+    }
+
+    .stat-item span {
+      color: var(--text-dim);
+      display: block;
+      font-size: 0.75rem;
+      text-transform: uppercase;
+    }
+
+    /* --- Results --- */
+    .results-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .results-panel h2 {
+      font-size: 1.1rem;
+      margin-bottom: 1rem;
+      color: var(--text);
+    }
+
+    .markdown-rendered {
+      font-size: 0.9rem;
+      line-height: 1.6;
+      color: var(--text);
+      max-height: 700px;
+      overflow-y: auto;
+      padding: 1.25rem 1.5rem;
+      background: var(--bg);
+      border-radius: 4px;
+      border: 1px solid var(--border);
+    }
+    .markdown-rendered h1 {
+      font-size: 1.3rem;
+      color: var(--accent);
+      margin-bottom: 0.5rem;
+      padding-bottom: 0.4rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .markdown-rendered h2 {
+      font-size: 1.05rem;
+      color: var(--text);
+      margin-top: 1.5rem;
+      margin-bottom: 0.5rem;
+      padding-bottom: 0.3rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .markdown-rendered h3 {
+      font-size: 0.95rem;
+      color: var(--accent);
+      margin-top: 1rem;
+      margin-bottom: 0.3rem;
+      font-weight: 600;
+    }
+    .markdown-rendered p { margin: 0.4rem 0; }
+    .markdown-rendered strong { color: var(--text); font-weight: 600; }
+    .markdown-rendered ul, .markdown-rendered ol {
+      margin: 0.4rem 0 0.6rem 1.5rem;
+    }
+    .markdown-rendered li { margin: 0.15rem 0; }
+    .markdown-rendered hr {
+      border: none;
+      border-top: 1px solid var(--border);
+      margin: 1.25rem 0;
+    }
+    .markdown-rendered a {
+      color: var(--blue);
+      text-decoration: none;
+    }
+    .markdown-rendered a:hover { text-decoration: underline; }
+    .markdown-rendered code {
+      font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+      font-size: 0.85em;
+      background: var(--surface2);
+      padding: 0.1rem 0.35rem;
+      border-radius: 3px;
+      color: var(--text);
+    }
+    .markdown-rendered pre {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.75rem;
+      overflow-x: auto;
+      font-size: 0.8rem;
+    }
+    .markdown-rendered pre code {
+      background: none;
+      padding: 0;
+    }
+    .markdown-rendered blockquote {
+      border-left: 3px solid var(--border);
+      padding-left: 0.75rem;
+      margin: 0.5rem 0;
+      color: var(--text-dim);
+      font-style: italic;
+    }
+
+    /* --- Report List --- */
+    .report-list {
+      list-style: none;
+    }
+
+    .report-list li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.5rem 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.85rem;
+    }
+
+    .report-list li:last-child { border-bottom: none; }
+
+    .report-list a {
+      color: var(--blue);
+      text-decoration: none;
+      cursor: pointer;
+    }
+
+    .report-list a:hover { text-decoration: underline; }
+
+    .report-list .meta {
+      color: var(--text-dim);
+      font-size: 0.75rem;
+    }
+
+    .hidden { display: none; }
+
+    /* --- Toggles --- */
+    .toggles {
+      display: flex;
+      gap: 1.25rem;
+      margin-top: 1rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--border);
+    }
+    .toggle {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: 0.85rem;
+      color: var(--text-dim);
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle input { width: auto; cursor: pointer; }
+    .toggle:hover { color: var(--text); }
+
+    /* --- Live Log --- */
+    .log-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem;
+      margin-bottom: 1.5rem;
+    }
+    .log-panel h2 {
+      font-size: 0.95rem;
+      margin-bottom: 0.75rem;
+      color: var(--text);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .log-panel h2 .clear-btn {
+      font-size: 0.75rem;
+      color: var(--text-dim);
+      cursor: pointer;
+      background: none;
+      border: none;
+      padding: 0.2rem 0.5rem;
+    }
+    .log-panel h2 .clear-btn:hover { color: var(--text); }
+    .log-panel h2 a {
+      color: var(--blue);
+      text-decoration: none;
+      border-bottom: 1px dotted currentColor;
+    }
+    .log-panel h2 a:hover { opacity: 0.8; }
+    .log {
+      font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+      font-size: 0.78rem;
+      line-height: 1.55;
+      max-height: 420px;
+      overflow-y: auto;
+      padding: 0.75rem;
+      background: var(--bg);
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-wrap: break-word;
+    }
+    .log-row { padding: 1px 0; }
+    .log-row.stage { color: var(--accent); font-weight: 600; margin-top: 0.4rem; }
+    .log-row.info { color: var(--text-dim); }
+    .log-row.fetched { color: var(--text); }
+    .log-row.pass { color: var(--green); }
+    .log-row.drop { color: #888; }
+    .log-row.llm-req { color: var(--blue); }
+    .log-row.llm-res { color: #b39ddb; }
+    .log-row.extracted { color: var(--green); font-weight: 500; }
+    .log-row.warn { color: #ffb74d; }
+    .log-row.error { color: var(--red); }
+    .log-row .body-preview {
+      display: block;
+      color: var(--text-dim);
+      padding-left: 1.5rem;
+      font-style: italic;
+      opacity: 0.75;
+    }
+    .log-row a {
+      color: inherit;
+      text-decoration: none;
+      border-bottom: 1px dotted currentColor;
+      opacity: 0.7;
+    }
+    .log-row a:hover { opacity: 1; }
+
+    /* --- Spinner --- */
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .spinner {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.6s linear infinite;
+      margin-right: 0.5rem;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Reddit Complaint Miner</h1>
+      <span>PRAW + VADER + Claude Haiku</span>
+    </header>
+
+    <!-- Config -->
+    <div class="config-panel">
+      <div class="config-grid">
+        <div class="full-width">
+          <label>Subreddits (comma-separated)</label>
+          <input type="text" id="subreddits" value="{{ defaults.subreddits | join(', ') }}" placeholder="startups, SaaS, webdev">
+        </div>
+        <div class="full-width">
+          <label>Keywords (comma-separated)</label>
+          <textarea id="keywords">{{ defaults.keywords | join(', ') }}</textarea>
+        </div>
+        <div>
+          <label>Posts per subreddit</label>
+          <input type="number" id="posts_per_sub" value="{{ defaults.posts_per_subreddit }}" min="10" max="200">
+        </div>
+        <div>
+          <label>Time filter</label>
+          <select id="time_filter">
+            <option value="day">Past 24 hours</option>
+            <option value="week" selected>Past week</option>
+            <option value="month">Past month</option>
+            <option value="year">Past year</option>
+          </select>
+        </div>
+        <div>
+          <label>Filter mode</label>
+          <select id="filter_mode" onchange="onFilterModeChange()">
+            <option value="compound" selected>Compound ≤ threshold (strict)</option>
+            <option value="neg">Neg ≥ threshold (lenient)</option>
+            <option value="none">None (LLM only)</option>
+          </select>
+        </div>
+        <div>
+          <label id="thresholdLabel">VADER threshold (compound ≤)</label>
+          <input type="number" id="vader_threshold" value="{{ defaults.vader_threshold }}" step="0.05" min="-1" max="1">
+        </div>
+      </div>
+
+      <div class="toggles">
+        <label class="toggle">
+          <input type="checkbox" id="dryRun">
+          Dry run <span style="opacity:0.6;">(skip LLM, see fetch + VADER only)</span>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" id="verbose" checked>
+          Verbose <span style="opacity:0.6;">(show post bodies + raw LLM output)</span>
+        </label>
+      </div>
+
+      <div class="controls">
+        <button class="btn-primary" id="scanBtn" onclick="runScan()">Run Scan</button>
+        <span class="status" id="status"></span>
+      </div>
+    </div>
+
+    <!-- Stats (live during scan) -->
+    <div class="stats-bar hidden" id="statsBar">
+      <div class="stat-item">
+        <strong id="statFetched">0</strong>
+        <span>Fetched</span>
+      </div>
+      <div class="stat-item">
+        <strong id="statFiltered">0</strong>
+        <span>After VADER</span>
+      </div>
+      <div class="stat-item">
+        <strong id="statPosts">0</strong>
+        <span>With Pain Points</span>
+      </div>
+      <div class="stat-item">
+        <strong id="statPains">0</strong>
+        <span>Pain Points</span>
+      </div>
+    </div>
+
+    <!-- Live Log -->
+    <div class="log-panel hidden" id="logPanel">
+      <h2>
+        <span>Live activity <span id="logFilename" style="font-size:0.75rem;color:var(--text-dim);margin-left:0.5rem;font-weight:400;"></span></span>
+        <span style="display:flex;gap:0.25rem;">
+          <button class="clear-btn" onclick="copyLog()" id="copyBtn">copy</button>
+          <button class="clear-btn" onclick="clearLog()">clear</button>
+        </span>
+      </h2>
+      <div class="log" id="log"></div>
+    </div>
+
+    <!-- Results -->
+    <div class="results-panel hidden" id="resultsPanel">
+      <h2>Results <span id="resultFilename" style="font-size:0.75rem;color:var(--text-dim);margin-left:0.5rem;"></span></h2>
+      <div class="markdown-rendered" id="markdownOutput"></div>
+    </div>
+
+    <!-- Saved Reports -->
+    <div class="results-panel">
+      <h2>Saved Reports</h2>
+      {% if reports %}
+      <ul class="report-list" id="reportList">
+        {% for r in reports %}
+        <li>
+          <a onclick="loadReport('{{ r.name }}')">{{ r.name }}</a>
+          <span class="meta">{{ (r.size / 1024) | round(1) }}KB</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p style="color:var(--text-dim);font-size:0.85rem;">No reports yet. Run your first scan above.</p>
+      {% endif %}
+    </div>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+    function renderMarkdown(md) {
+      const el = $('markdownOutput');
+      if (window.marked) {
+        // Render as HTML; open links in a new tab.
+        const html = marked.parse(md, { gfm: true, breaks: false });
+        el.innerHTML = html;
+        el.querySelectorAll('a').forEach(a => { a.target = '_blank'; a.rel = 'noopener'; });
+      } else {
+        el.textContent = md;  // fallback if CDN blocked
+      }
+    }
+
+    let counters = { fetched: 0, passed: 0, dropped: 0, extracted: 0, painPoints: 0 };
+
+    function appendLog(html, cls = 'info') {
+      const log = $('log');
+      const row = document.createElement('div');
+      row.className = `log-row ${cls}`;
+      row.innerHTML = html;
+      log.appendChild(row);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function clearLog() { $('log').innerHTML = ''; }
+
+    function onFilterModeChange() {
+      const mode = $('filter_mode').value;
+      const input = $('vader_threshold');
+      const label = $('thresholdLabel');
+      if (mode === 'compound') {
+        label.textContent = 'VADER threshold (compound ≤)';
+        input.value = '-0.3';
+        input.disabled = false;
+      } else if (mode === 'neg') {
+        label.textContent = 'VADER threshold (neg ≥)';
+        input.value = '0.05';
+        input.disabled = false;
+      } else {
+        label.textContent = 'VADER threshold (unused — filter off)';
+        input.disabled = true;
+      }
+    }
+
+    async function copyLog() {
+      const text = $('log').innerText;
+      const btn = $('copyBtn');
+      const original = btn.textContent;
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'copied!';
+      } catch (e) {
+        btn.textContent = 'failed';
+      }
+      setTimeout(() => { btn.textContent = original; }, 1200);
+    }
+
+    function prependSavedReport(filename, sizeBytes) {
+      const reportsContainer = document.querySelector('.results-panel:last-of-type');
+      if (!reportsContainer) return;
+      let list = $('reportList');
+      if (!list) {
+        // No reports yet — replace the "no reports" paragraph with a fresh list.
+        const p = reportsContainer.querySelector('p');
+        if (p) p.remove();
+        list = document.createElement('ul');
+        list.className = 'report-list';
+        list.id = 'reportList';
+        reportsContainer.appendChild(list);
+      }
+      const existing = list.querySelector(`a[data-filename="${filename}"]`);
+      if (existing) return;  // already present (e.g., previous session)
+      const li = document.createElement('li');
+      const sizeKb = sizeBytes != null ? (sizeBytes / 1024).toFixed(1) : '?';
+      li.innerHTML = `<a data-filename="${filename}" onclick="loadReport('${filename}')">${filename}</a><span class="meta">${sizeKb}KB</span>`;
+      list.insertBefore(li, list.firstChild);
+    }
+
+    function resetCounters() {
+      counters = { fetched: 0, passed: 0, dropped: 0, extracted: 0, painPoints: 0 };
+      $('statFetched').textContent = '0';
+      $('statFiltered').textContent = '0';
+      $('statPosts').textContent = '0';
+      $('statPains').textContent = '0';
+    }
+
+    function handleEvent(ev) {
+      const verbose = $('verbose').checked;
+
+      switch (ev.type) {
+        case 'started': {
+          const dr = ev.dry_run ? ' [DRY RUN]' : '';
+          const mode = ev.filter_mode || 'compound';
+          let filt;
+          if (mode === 'none') filt = 'filter=none';
+          else if (mode === 'neg') filt = `neg ≥ ${ev.vader_threshold}`;
+          else filt = `compound ≤ ${ev.vader_threshold}`;
+          appendLog(`▶ Scan started${dr}: ${ev.subreddits.length} subs · ${ev.keywords.length} keywords · ${ev.posts_per_sub}/sub · ${filt} · ${ev.time_filter}`, 'stage');
+          if (ev.log_filename) {
+            $('logFilename').innerHTML = `→ <a href="/raw/${encodeURIComponent(ev.log_filename)}" target="_blank" rel="noopener">output/${escapeHtml(ev.log_filename)}</a>`;
+          }
+          break;
+        }
+        case 'stage':
+          appendLog(`▶ ${escapeHtml(ev.msg)}`, 'stage');
+          break;
+        case 'stage_done':
+          appendLog(`  └ ${ev.stage} done — kept ${ev.count}${ev.dropped !== undefined ? `, dropped ${ev.dropped}` : ''}`, 'info');
+          break;
+        case 'log':
+          appendLog(escapeHtml(ev.msg), ev.level === 'error' ? 'error' : ev.level === 'warn' ? 'warn' : 'info');
+          break;
+        case 'fetched': {
+          counters.fetched++;
+          $('statFetched').textContent = counters.fetched;
+          const p = ev.post;
+          let html = `↓ <a href="${escapeHtml(p.url)}" target="_blank">r/${escapeHtml(p.subreddit)}</a> ↑${p.score} · ${p.num_comments}c · ${escapeHtml(p.title)}`;
+          if (verbose && p.body_preview) {
+            html += `<span class="body-preview">${escapeHtml(p.body_preview)}${p.body_len > p.body_preview.length ? '…' : ''}</span>`;
+          }
+          appendLog(html, 'fetched');
+          break;
+        }
+        case 'vader': {
+          if (ev.passed) {
+            counters.passed++;
+            $('statFiltered').textContent = counters.passed;
+          } else {
+            counters.dropped++;
+          }
+          const sign = ev.passed ? '✓' : '✗';
+          const score = ev.compound.toFixed(3).padStart(6);
+          const detail = verbose ? ` (neg ${ev.neg.toFixed(2)} / neu ${ev.neu.toFixed(2)} / pos ${ev.pos.toFixed(2)})` : '';
+          appendLog(`  ${sign} VADER ${score}${detail} · ${escapeHtml(ev.title.slice(0, 100))}`, ev.passed ? 'pass' : 'drop');
+          break;
+        }
+        case 'llm_request': {
+          let html = `→ LLM [${ev.index}/${ev.total}] ${escapeHtml(ev.title.slice(0, 100))}`;
+          if (verbose && ev.body_preview) {
+            html += `<span class="body-preview">${escapeHtml(ev.body_preview.slice(0, 600))}${ev.body_preview.length > 600 ? '…' : ''}</span>`;
+          }
+          appendLog(html, 'llm-req');
+          break;
+        }
+        case 'llm_response': {
+          const intent = ev.post_intent ? ` intent=${escapeHtml(ev.post_intent)}` : '';
+          let html = `← LLM (${ev.pain_count} pain)${intent} ${escapeHtml(ev.title.slice(0, 100))}`;
+          if (verbose) {
+            html += `<span class="body-preview">${escapeHtml(ev.raw.slice(0, 800))}${ev.raw.length > 800 ? '…' : ''}</span>`;
+          }
+          appendLog(html, 'llm-res');
+          if (ev.pain_count > 0) {
+            counters.extracted++;
+            counters.painPoints += ev.pain_count;
+            $('statPosts').textContent = counters.extracted;
+            $('statPains').textContent = counters.painPoints;
+            for (const pp of ev.pain_points) {
+              const sw = pp.affected_software ? ` · ${escapeHtml(pp.affected_software)}` : '';
+              appendLog(`    ✓ [${escapeHtml(pp.category)} · ${pp.severity}/5${sw}] ${escapeHtml(pp.pain)}`, 'extracted');
+              if (pp.product_idea) {
+                appendLog(`      💡 ${escapeHtml(pp.product_idea)}`, 'extracted');
+              }
+            }
+          }
+          break;
+        }
+        case 'llm_error': {
+          let html = `  ✗ LLM error on "${escapeHtml(ev.title.slice(0, 80))}": ${escapeHtml(ev.msg)}`;
+          if (ev.raw) {
+            html += `<span class="body-preview">raw: ${escapeHtml(ev.raw.slice(0, 600))}${ev.raw.length > 600 ? '…' : ''}</span>`;
+          }
+          appendLog(html, 'error');
+          break;
+        }
+        case 'error':
+          appendLog(`✗ ${escapeHtml(ev.msg)}`, 'error');
+          break;
+        case 'done': {
+          const s = ev.stats;
+          appendLog(`✓ Done — fetched ${s.total_fetched} · VADER kept ${s.after_sentiment} · ${s.with_pain_points} posts had pain · ${s.total_pain_points} total pain points`, 'stage');
+          renderMarkdown(ev.markdown);
+          $('resultFilename').textContent = ev.filename || '(dry run — no file)';
+          $('resultsPanel').classList.remove('hidden');
+          $('resultsPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+          if (ev.filename) {
+            prependSavedReport(ev.filename, ev.markdown ? new Blob([ev.markdown]).size : null);
+          }
+          const status = $('status');
+          status.className = 'status done';
+          status.textContent = ev.dry_run ? 'Dry run complete' : `Done — saved to output/${ev.filename}`;
+          break;
+        }
+      }
+    }
+
+    async function runScan() {
+      const btn = $('scanBtn');
+      const status = $('status');
+
+      btn.disabled = true;
+      status.className = 'status running';
+      status.innerHTML = '<span class="spinner"></span>Scanning...';
+      $('statsBar').classList.remove('hidden');
+      $('logPanel').classList.remove('hidden');
+      $('resultsPanel').classList.add('hidden');
+      clearLog();
+      resetCounters();
+
+      const payload = {
+        subreddits: $('subreddits').value,
+        keywords: $('keywords').value,
+        posts_per_sub: $('posts_per_sub').value,
+        vader_threshold: $('vader_threshold').value,
+        filter_mode: $('filter_mode').value,
+        time_filter: $('time_filter').value,
+        dry_run: $('dryRun').checked,
+      };
+
+      try {
+        const res = await fetch('/scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+          status.className = 'status error';
+          status.textContent = err.error || `HTTP ${res.status}`;
+          btn.disabled = false;
+          return;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop();
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              handleEvent(JSON.parse(trimmed));
+            } catch (e) {
+              console.warn('Bad event line:', trimmed, e);
+            }
+          }
+        }
+      } catch (e) {
+        status.className = 'status error';
+        status.textContent = `Error: ${e.message}`;
+        appendLog(`✗ Stream error: ${escapeHtml(e.message)}`, 'error');
+      }
+
+      btn.disabled = false;
+    }
+
+    async function loadReport(filename) {
+      const res = await fetch(`/report/${filename}`);
+      const data = await res.json();
+      if (data.markdown) {
+        renderMarkdown(data.markdown);
+        $('resultFilename').textContent = filename;
+        $('resultsPanel').classList.remove('hidden');
+        $('resultsPanel').scrollIntoView({ behavior: 'smooth' });
+      }
+    }
+  </script>
+</body>
+</html>
