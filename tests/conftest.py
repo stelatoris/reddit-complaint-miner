@@ -61,3 +61,15 @@ def embedding_to_bytes():
     def _pack(vec: list[float]) -> bytes:
         return struct.pack(f"{len(vec)}f", *vec)
     return _pack
+
+
+@pytest.fixture(scope="session")
+def embedding_model():
+    """Session-scoped sentence-transformers model.
+
+    Loaded once per `pytest` invocation so we pay the ~80MB download (first run)
+    or ~3s load (subsequent runs) only once. Tests that need the real model
+    declare this fixture; pure-math tests don't need it.
+    """
+    from embeddings import get_model
+    return get_model()
