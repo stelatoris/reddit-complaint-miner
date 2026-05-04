@@ -1,0 +1,154 @@
+# Mission
+
+> The thread. Read first, always. Update whenever reality drifts from what's written here.
+
+---
+
+## Overall Goal
+
+A personal tool for continuous pain point discovery. Scans Reddit daily for complaints, accumulates them over time, clusters them by underlying job, scores them by potential, and surfaces the most promising product opportunities through an intuitive dashboard. The gold nuggets should be impossible to miss.
+
+**Who it's for:** Hasan — feeding his product discovery pipeline.
+**Not a product:** This is a personal tool. No multi-user, no auth, no monetization.
+
+---
+
+## Current Phase
+
+**Phase 2 — v2 Architecture (Living Accumulator)** — Phase 1 (scan → markdown report) is complete and working. Now evolving into a persistent system with SQLite storage, clustering, scoring, and a dashboard.
+
+---
+
+## Active Task
+
+Design and build v2 — the living accumulator. Key changes:
+
+1. SQLite database replaces standalone markdown reports — pain points accumulate across scans
+2. Enriched extraction prompt — capture workaround signals, existing solutions mentioned, WTP indicators per post
+3. Clustering module — LLM groups pain points by underlying job, scores clusters
+4. Dashboard as primary view — bubble chart (frequency × severity × engagement), ranked cluster cards with signal tags and scoring bars
+5. Scan config moves to secondary page; dashboard is the landing page
+6. Markdown reports become exports, not primary output
+
+---
+
+## Architecture (v2)
+
+### Data Model (SQLite)
+
+- `posts` — id, subreddit, title, body, score, num_comments, url, created_utc, author, vader_compound, scanned_at
+- `pain_points` — id, canonical_text, category, severity, embedding (BLOB, 384 floats), first_seen, last_seen, sighting_count
+- `sightings` — id, pain_point_id, post_id, quote, workaround, existing_solutions, wtp_signal, extracted_at
+- `clusters` — id, name, job_description, composite_score, created_at, updated_at
+- `cluster_members` — pain_point_id, cluster_id
+
+**Key change from initial design:** Pain points and sightings are now separate tables. A "pain point" is a unique complaint (e.g., "calendar tools don't sync reliably"). Each Reddit post that expresses that complaint is a "sighting." This enables accurate frequency counting and preserves per-post evidence while deduplicating the underlying pain.
+
+### Pain Point Deduplication (Semantic Matching)
+
+**Problem:** Each scan extracts pain points from new posts. Many will express complaints we've already captured. We need to merge duplicates without sending the entire pain point list to the LLM (context grows unbounded, expensive).
+
+**Solution:** Local sentence embeddings for cheap semantic matching.
+
+- **Model:** `all-MiniLM-L6-v2` via `sentence-transformers` — 80MB model, runs on CPU, ~10ms per sentence, produces 384-dim vectors
+- **Storage:** Embedding stored as BLOB in `pain_points.embedding` column (~1.5KB per pain point)
+- **Match flow per extracted pain:**
+  1. Haiku extracts pain point from post (same as v1 — LLM never sees existing list)
+  2. Compute embedding locally via sentence-transformers
+  3. Load all existing embeddings from DB, compute cosine similarity
+  4. If similarity > **0.82** → match. Add as new sighting to existing pain point, increment `sighting_count`, update `last_seen`
+  5. If similarity **0.75–0.82** → flag as "possible duplicate" for manual review
+  6. If similarity < **0.75** → new pain point. Insert with its embedding.
+
+**Why this over LLM-based matching:**
+- Cost: $0 (runs locally) vs. growing token costs as pain list expands
+- Speed: cosine similarity over 10K embeddings takes <1 second
+- Scale: works fine up to ~100K pain points. Beyond that, add approximate nearest neighbor (FAISS/Annoy), but that's a much-later problem.
+
+**Thresholds (0.82 / 0.75) are starting points.** Will tune based on observed merge quality. The review zone (0.75–0.82) prevents bad auto-merges while we calibrate.
+
+**Dependency:** `sentence-transformers` added to requirements. First run downloads model (~80MB), then cached locally.
+
+### Pipeline (daily flow)
+
+1. Scanner runs → new posts fetched (dedup by post URL)
+2. VADER pre-filter → negative posts sent to Haiku for pain point extraction
+3. Each extracted pain point → embed locally → cosine match against existing pain points in DB
+4. Match → new sighting linked to existing pain point. No match → new pain point created.
+5. Unclustered pain points get assigned to existing clusters or seed new ones (LLM pass — future module)
+6. Cluster scores recalculate (frequency, avg severity, total engagement, WTP signals, solution gap, subreddit spread)
+7. Dashboard reflects current state
+
+### Scoring Dimensions (per cluster)
+
+- **Frequency** — count of independent voices (unique posts)
+- **Avg severity** — mean severity across pain points (1-5)
+- **Total engagement** — sum of (upvotes + comments) across posts
+- **Subreddit spread** — distinct subreddits (universality signal)
+- **Willingness to pay** — workarounds described, paying for bad solutions, explicit WTP language
+- **Solution gap** — existing tools mentioned negatively, failed solutions cited
+- **Composite score** — weighted combination, 0-100
+
+### Dashboard Design (mockup approved)
+
+- Top: metric cards (clusters, pain points, avg severity, high-potential count)
+- Middle: bubble chart — x=frequency, y=severity, size=engagement. Top-right = gold zone
+- Bottom: cluster cards ranked by composite score, scoring bars + signal tags
+- "Generate brief" button per cluster → one-pager for product discovery
+
+### Tech Stack
+
+- Python, FastAPI, SQLite (single file DB)
+- httpx for Reddit public JSON (no API key needed)
+- VADER for sentiment pre-filter
+- Anthropic Claude Haiku for extraction + clustering
+- Jinja2 templates + vanilla JS for UI
+
+---
+
+## Key Decisions
+
+1. **No Reddit API key** — public `.json` endpoints. 10 req/min by IP. Reddit killed self-service keys Nov 2025.
+2. **Browser User-Agent** — Cloudflare blocks bot UAs on Reddit .json endpoints. Using Safari UA.
+3. **Fresh httpx client per subreddit** — Cloudflare flags reused connections across subs as bot traffic.
+4. **VADER + LLM two-stage** — VADER pre-filter is fast/free, LLM only processes negatives. ~$5-10/month.
+5. **Personal tool** — no auth, no multi-user, no commercial API tier.
+6. **Enriched extraction prompt** — v2 adds workaround, existing_solutions, wtp_signal fields (not yet implemented).
+7. **Local sentence embeddings for dedup** — `all-MiniLM-L6-v2` (384-dim, CPU, ~10ms/sentence). Avoids sending growing pain point list to LLM. Cosine similarity matching with 0.82 auto-merge threshold and 0.75–0.82 review zone.
+8. **Pain points vs. sightings split** — a pain point is a unique complaint; sightings are individual Reddit posts expressing it. Enables accurate frequency counting without double-counting rephrased duplicates.
+
+---
+
+## Tangent Stack
+
+_(empty)_
+
+---
+
+## Last Session Ended
+
+- **Completed:** v1 built and working. Reworked from PRAW to public JSON endpoints. Moved to AI-Apps. Designed v2 architecture. Dashboard mockup approved. Identified data gaps. Project memory scaffolded. Designed pain point dedup system (sentence embeddings + cosine similarity). Split data model into pain_points + sightings tables. **Module 1 (db.py) implemented test-first** — 25 pytest tests covering schema, posts upsert, pain_points + embedding round-trip, sightings with FK enforcement, compute-on-read aggregates (sighting_count, severity, last_seen), listing/sorting/pagination, scans, and edge cases. All passing.
+- **Next:** Module 2 — enrich extraction prompt with `workaround`, `existing_solutions`, `wtp_signal` fields. Module 3 — `embeddings.py` with sentence-transformers. Module 4 — wire DB + dedup into the pipeline. Modules 5–6 — pain points list view + scan history view.
+- **Blocked on:** Nothing.
+
+---
+
+## Build Order (v2 modules)
+
+1. **SQLite layer** — schema, migrations, CRUD helpers for new data model
+2. **Enriched extraction prompt** — workaround, existing_solutions, wtp_signal fields
+3. **Embedding + dedup module** — sentence-transformers integration, cosine matching, sighting merge logic
+4. **Pain point list view** — the fundamental UI showing accumulated pain points, sortable by frequency/severity/recency
+5. **Clustering module** — LLM groups pain points by underlying job
+6. **Dashboard** — bubble chart, cluster cards, composite scores
+7. **Daily scan automation** — cron/scheduler for hands-off daily runs
+
+Each module is independently testable. 1–3 are backend, 4–6 are frontend, 7 is ops.
+
+---
+
+## Change Log
+
+- **2026-05-04** — Project created. v1 complete (scan → markdown). v2 architecture designed. Project memory scaffolded.
+- **2026-05-04** — Designed pain point dedup system: sentence embeddings (all-MiniLM-L6-v2), cosine similarity matching, 0.82/0.75 thresholds. Split data model into pain_points + sightings. Documented build order.
+- **2026-05-04** — Module 1 (`db.py`) shipped test-first. Adopted TDD for all v2 modules going forward. Two architectural decisions logged that diverge from SPEC-V2: (1) compute pain_point aggregates on read instead of caching; (2) enforce SQLite foreign keys on every connection. Added `tests/` directory and `requirements-dev.txt` with pytest.

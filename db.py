@@ -1,0 +1,381 @@
+"""
+SQLite layer for the v2 living accumulator.
+
+Single-file module, raw SQL, no ORM. Two important architectural choices encoded here:
+
+1. Aggregates on `pain_points` (sighting_count, severity, last_seen) are computed on
+   read via SQL aggregates over `sightings`. They are NOT cached columns.
+   See: docs/decisions/compute-pain-point-aggregates-on-read.md
+
+2. Foreign-key enforcement is turned on for every connection. SQLite ignores
+   REFERENCES clauses by default; the PRAGMA is per-connection, not per-DB.
+   See: docs/decisions/sqlite-foreign-keys-enforced.md
+
+DB file lives at data/miner.db unless db_path is overridden (tests use temp paths).
+"""
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+DEFAULT_DB_PATH = "data/miner.db"
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS posts (
+    id TEXT PRIMARY KEY,
+    subreddit TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT,
+    score INTEGER DEFAULT 0,
+    num_comments INTEGER DEFAULT 0,
+    url TEXT NOT NULL UNIQUE,
+    created_utc TEXT,
+    author TEXT,
+    vader_compound REAL,
+    scanned_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pain_points (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_text TEXT NOT NULL,
+    category TEXT NOT NULL,
+    embedding BLOB,
+    first_seen TEXT NOT NULL,
+    status TEXT DEFAULT 'active'
+);
+
+CREATE TABLE IF NOT EXISTS sightings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pain_point_id INTEGER NOT NULL REFERENCES pain_points(id),
+    post_id TEXT NOT NULL REFERENCES posts(id),
+    quote TEXT,
+    pain_text TEXT NOT NULL,
+    severity INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    affected_software TEXT,
+    product_idea TEXT,
+    workaround TEXT,
+    existing_solutions TEXT,
+    wtp_signal TEXT,
+    extracted_at TEXT NOT NULL,
+    UNIQUE(pain_point_id, post_id)
+);
+
+CREATE TABLE IF NOT EXISTS scans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    subreddits TEXT NOT NULL,
+    keywords TEXT NOT NULL,
+    posts_per_sub INTEGER,
+    time_filter TEXT,
+    vader_threshold REAL,
+    filter_mode TEXT,
+    posts_fetched INTEGER DEFAULT 0,
+    posts_after_vader INTEGER DEFAULT 0,
+    pain_points_found INTEGER DEFAULT 0,
+    new_pain_points INTEGER DEFAULT 0,
+    matched_sightings INTEGER DEFAULT 0,
+    status TEXT DEFAULT 'running'
+);
+
+CREATE INDEX IF NOT EXISTS idx_sightings_pain_point ON sightings(pain_point_id);
+CREATE INDEX IF NOT EXISTS idx_sightings_post ON sightings(post_id);
+CREATE INDEX IF NOT EXISTS idx_pain_points_status ON pain_points(status);
+CREATE INDEX IF NOT EXISTS idx_posts_url ON posts(url);
+"""
+
+# Whitelist of columns we allow callers to sort by, mapped to their SQL expression.
+# Both stored columns and computed aggregates are valid sort keys here.
+_SORT_EXPRS = {
+    "sighting_count": "sighting_count",
+    "severity": "severity",
+    "first_seen": "pp.first_seen",
+    "last_seen": "last_seen",
+}
+
+
+def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
+    """Create tables and indexes if they don't exist. Creates parent dir if needed."""
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    with get_db(db_path) as conn:
+        conn.executescript(_SCHEMA)
+        conn.commit()
+
+
+@contextmanager
+def get_db(db_path: str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
+    """Yield a connection with row_factory and FK enforcement set."""
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+# ---------- Posts ----------
+
+def upsert_post(post: dict, db_path: str = DEFAULT_DB_PATH) -> bool:
+    """Insert post; return True if newly inserted, False if URL already exists.
+
+    Uses INSERT OR IGNORE on the unique URL constraint. The `id` PRIMARY KEY
+    would also conflict on duplicate Reddit IDs, which is the same outcome.
+    """
+    from datetime import datetime, timezone
+    scanned_at = datetime.now(timezone.utc).isoformat()
+    with get_db(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO posts
+              (id, subreddit, title, body, score, num_comments, url,
+               created_utc, author, vader_compound, scanned_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                post["id"],
+                post["subreddit"],
+                post["title"],
+                post.get("body", ""),
+                post.get("score", 0),
+                post.get("num_comments", 0),
+                post["url"],
+                post.get("created_utc"),
+                post.get("author"),
+                post.get("vader_compound"),
+                scanned_at,
+            ),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+# ---------- Pain points ----------
+
+def create_pain_point(
+    canonical_text: str,
+    category: str,
+    embedding: bytes,
+    first_seen: str,
+    db_path: str = DEFAULT_DB_PATH,
+) -> int:
+    """Insert a new pain point; return its row ID."""
+    with get_db(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO pain_points (canonical_text, category, embedding, first_seen)
+            VALUES (?, ?, ?, ?)
+            """,
+            (canonical_text, category, embedding, first_seen),
+        )
+        conn.commit()
+        return cur.lastrowid
+
+
+def get_all_embeddings(db_path: str = DEFAULT_DB_PATH) -> list[tuple[int, bytes]]:
+    """Return [(pain_point_id, embedding_blob), ...] for all *active* pain points."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, embedding FROM pain_points WHERE status = 'active' AND embedding IS NOT NULL"
+        ).fetchall()
+    return [(r["id"], bytes(r["embedding"])) for r in rows]
+
+
+def get_pain_points(
+    sort_by: str = "sighting_count",
+    order: str = "desc",
+    limit: int = 100,
+    offset: int = 0,
+    db_path: str = DEFAULT_DB_PATH,
+) -> list[dict]:
+    """Return active pain points with computed-on-read aggregates.
+
+    Each row dict has: id, canonical_text, category, first_seen, status,
+    sighting_count, severity (avg or None), last_seen (max or None).
+    """
+    if sort_by not in _SORT_EXPRS:
+        raise ValueError(f"sort_by must be one of {list(_SORT_EXPRS)}")
+    if order.lower() not in ("asc", "desc"):
+        raise ValueError("order must be 'asc' or 'desc'")
+    sort_expr = _SORT_EXPRS[sort_by]
+    direction = order.upper()
+
+    sql = f"""
+        SELECT
+            pp.id,
+            pp.canonical_text,
+            pp.category,
+            pp.first_seen,
+            pp.status,
+            COUNT(s.id) AS sighting_count,
+            AVG(s.severity) AS severity,
+            MAX(s.extracted_at) AS last_seen
+        FROM pain_points pp
+        LEFT JOIN sightings s ON s.pain_point_id = pp.id
+        WHERE pp.status = 'active'
+        GROUP BY pp.id
+        ORDER BY {sort_expr} {direction}
+        LIMIT ? OFFSET ?
+    """
+    with get_db(db_path) as conn:
+        rows = conn.execute(sql, (limit, offset)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_pain_point_detail(pain_point_id: int, db_path: str = DEFAULT_DB_PATH) -> dict:
+    """Return one pain point with its sightings (each joined to its post)."""
+    with get_db(db_path) as conn:
+        pp_row = conn.execute(
+            """
+            SELECT
+                pp.id, pp.canonical_text, pp.category, pp.first_seen, pp.status,
+                COUNT(s.id) AS sighting_count,
+                AVG(s.severity) AS severity,
+                MAX(s.extracted_at) AS last_seen
+            FROM pain_points pp
+            LEFT JOIN sightings s ON s.pain_point_id = pp.id
+            WHERE pp.id = ?
+            GROUP BY pp.id
+            """,
+            (pain_point_id,),
+        ).fetchone()
+        if pp_row is None:
+            raise KeyError(f"pain_point {pain_point_id} not found")
+
+        sightings = conn.execute(
+            """
+            SELECT
+                s.id, s.pain_point_id, s.post_id, s.quote, s.pain_text,
+                s.severity, s.category, s.affected_software, s.product_idea,
+                s.workaround, s.existing_solutions, s.wtp_signal, s.extracted_at,
+                p.title AS post_title, p.subreddit, p.url, p.score, p.num_comments
+            FROM sightings s
+            JOIN posts p ON p.id = s.post_id
+            WHERE s.pain_point_id = ?
+            ORDER BY s.extracted_at DESC
+            """,
+            (pain_point_id,),
+        ).fetchall()
+
+    detail = dict(pp_row)
+    detail["sightings"] = [dict(r) for r in sightings]
+    return detail
+
+
+# ---------- Sightings ----------
+
+def add_sighting(
+    pain_point_id: int,
+    post_id: str,
+    sighting_data: dict,
+    extracted_at: str,
+    db_path: str = DEFAULT_DB_PATH,
+) -> None:
+    """Insert a sighting row. FK enforcement raises if pain_point or post is missing.
+    UNIQUE(pain_point_id, post_id) raises IntegrityError on duplicate."""
+    with get_db(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO sightings
+              (pain_point_id, post_id, quote, pain_text, severity, category,
+               affected_software, product_idea, workaround, existing_solutions,
+               wtp_signal, extracted_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                pain_point_id,
+                post_id,
+                sighting_data.get("quote"),
+                sighting_data["pain_text"],
+                int(sighting_data["severity"]),
+                sighting_data["category"],
+                sighting_data.get("affected_software"),
+                sighting_data.get("product_idea"),
+                sighting_data.get("workaround"),
+                sighting_data.get("existing_solutions"),
+                sighting_data.get("wtp_signal"),
+                extracted_at,
+            ),
+        )
+        conn.commit()
+
+
+# ---------- Scans ----------
+
+def create_scan(config: dict, db_path: str = DEFAULT_DB_PATH) -> int:
+    """Insert a scan record from a config dict; return its row ID.
+    `subreddits` and `keywords` are stored as JSON arrays."""
+    with get_db(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO scans
+              (started_at, subreddits, keywords, posts_per_sub, time_filter,
+               vader_threshold, filter_mode)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                config["started_at"],
+                json.dumps(config["subreddits"]),
+                json.dumps(config["keywords"]),
+                config.get("posts_per_sub"),
+                config.get("time_filter"),
+                config.get("vader_threshold"),
+                config.get("filter_mode"),
+            ),
+        )
+        conn.commit()
+        return cur.lastrowid
+
+
+_SCAN_UPDATABLE = {
+    "completed_at", "posts_fetched", "posts_after_vader", "pain_points_found",
+    "new_pain_points", "matched_sightings", "status",
+}
+
+
+def update_scan(scan_id: int, updates: dict, db_path: str = DEFAULT_DB_PATH) -> None:
+    """Patch a scan row. Only keys in _SCAN_UPDATABLE are accepted."""
+    bad = set(updates) - _SCAN_UPDATABLE
+    if bad:
+        raise ValueError(f"unknown scan fields: {bad}")
+    if not updates:
+        return
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    values = list(updates.values()) + [scan_id]
+    with get_db(db_path) as conn:
+        conn.execute(f"UPDATE scans SET {set_clause} WHERE id = ?", values)
+        conn.commit()
+
+
+def get_scans(limit: int = 20, db_path: str = DEFAULT_DB_PATH) -> list[dict]:
+    """Return recent scans, newest first by started_at."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, started_at, completed_at, subreddits, keywords,
+                   posts_per_sub, time_filter, vader_threshold, filter_mode,
+                   posts_fetched, posts_after_vader, pain_points_found,
+                   new_pain_points, matched_sightings, status
+            FROM scans
+            ORDER BY started_at DESC, id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        # Parse JSON-encoded lists back to Python lists for callers.
+        try:
+            d["subreddits"] = json.loads(d["subreddits"])
+        except (json.JSONDecodeError, TypeError):
+            pass
+        try:
+            d["keywords"] = json.loads(d["keywords"])
+        except (json.JSONDecodeError, TypeError):
+            pass
+        out.append(d)
+    return out

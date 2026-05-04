@@ -1,0 +1,421 @@
+"""
+Tests for db.py — the SQLite layer for v2.
+
+These tests encode our assumptions before db.py exists. They WILL fail until
+db.py is implemented. The order matches the test list discussed before
+implementation:
+  1-3   schema / init / idempotency
+  4-6   posts upsert
+  7-10  pain_points + embedding round-trip
+  11-15 sightings + compute-on-read aggregates
+  16-19 listing / sorting / pagination
+  20-22 scans
+  23-24 foreign-key enforcement
+  25-26 edge cases
+"""
+
+import sqlite3
+import struct
+
+import pytest
+
+
+# ---------- Schema / init ----------
+
+def test_init_db_creates_all_tables(fresh_db):
+    import db
+    with db.get_db(fresh_db) as conn:
+        names = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+    assert {"posts", "pain_points", "sightings", "scans"}.issubset(names)
+
+
+def test_init_db_is_idempotent(db_path):
+    import db
+    db.init_db(db_path)
+    db.init_db(db_path)  # must not raise
+    with db.get_db(db_path) as conn:
+        names = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+    assert {"posts", "pain_points", "sightings", "scans"}.issubset(names)
+
+
+def test_init_db_creates_indexes(fresh_db):
+    import db
+    with db.get_db(fresh_db) as conn:
+        idx = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'"
+        )}
+    expected = {
+        "idx_sightings_pain_point",
+        "idx_sightings_post",
+        "idx_pain_points_status",
+        "idx_posts_url",
+    }
+    assert expected.issubset(idx)
+
+
+# ---------- Posts ----------
+
+def test_upsert_post_inserts_new_returns_true(fresh_db, sample_post):
+    import db
+    assert db.upsert_post(sample_post, db_path=fresh_db) is True
+
+
+def test_upsert_post_duplicate_url_returns_false(fresh_db, sample_post):
+    import db
+    db.upsert_post(sample_post, db_path=fresh_db)
+    assert db.upsert_post(sample_post, db_path=fresh_db) is False
+
+
+def test_post_retrievable_by_id(fresh_db, sample_post):
+    import db
+    db.upsert_post(sample_post, db_path=fresh_db)
+    with db.get_db(fresh_db) as conn:
+        row = conn.execute(
+            "SELECT title, subreddit FROM posts WHERE id = ?",
+            (sample_post["id"],),
+        ).fetchone()
+    assert row is not None
+    assert row["title"] == sample_post["title"]
+    assert row["subreddit"] == sample_post["subreddit"]
+
+
+# ---------- Pain points + embeddings ----------
+
+def test_create_pain_point_returns_positive_id(fresh_db, sample_embedding,
+                                                 embedding_to_bytes, now_iso):
+    import db
+    pid = db.create_pain_point(
+        canonical_text="Apps crash on launch",
+        category="reliability",
+        embedding=embedding_to_bytes(sample_embedding),
+        first_seen=now_iso,
+        db_path=fresh_db,
+    )
+    assert isinstance(pid, int) and pid > 0
+
+
+def test_embedding_blob_round_trips(sample_embedding, embedding_to_bytes):
+    """The bytes packing has to round-trip cleanly to the same vector."""
+    blob = embedding_to_bytes(sample_embedding)
+    assert len(blob) == 384 * 4  # float32 = 4 bytes each
+    unpacked = list(struct.unpack(f"{len(sample_embedding)}f", blob))
+    assert len(unpacked) == 384
+    for a, b in zip(sample_embedding, unpacked):
+        assert abs(a - b) < 1e-6
+
+
+def test_get_all_embeddings_empty(fresh_db):
+    import db
+    assert db.get_all_embeddings(db_path=fresh_db) == []
+
+
+def test_get_all_embeddings_returns_active_only(fresh_db, sample_embedding,
+                                                  embedding_to_bytes, now_iso):
+    import db
+    blob = embedding_to_bytes(sample_embedding)
+    active_id = db.create_pain_point("Active pain", "UX", blob, now_iso, db_path=fresh_db)
+    archived_id = db.create_pain_point("Archived pain", "UX", blob, now_iso, db_path=fresh_db)
+    # Archive one
+    with db.get_db(fresh_db) as conn:
+        conn.execute("UPDATE pain_points SET status='archived' WHERE id=?", (archived_id,))
+        conn.commit()
+
+    rows = db.get_all_embeddings(db_path=fresh_db)
+    ids = [r[0] for r in rows]
+    assert active_id in ids
+    assert archived_id not in ids
+    # Each row is (id, blob_bytes)
+    assert all(isinstance(r[1], (bytes, memoryview)) for r in rows)
+
+
+# ---------- Sightings + compute-on-read aggregates ----------
+
+def _seed_post_and_pain(db_module, db_path, sample_post, embedding_blob, now_iso):
+    """Helper: insert one post and one pain point, return their IDs."""
+    db_module.upsert_post(sample_post, db_path=db_path)
+    pain_id = db_module.create_pain_point(
+        canonical_text="OneDrive crashes Explorer",
+        category="reliability",
+        embedding=embedding_blob,
+        first_seen=now_iso,
+        db_path=db_path,
+    )
+    return sample_post["id"], pain_id
+
+
+def _make_sighting(quote="audio cuts and the video freezes", severity=3):
+    return {
+        "quote": quote,
+        "pain_text": "OneDrive crashes Explorer when opening Pictures",
+        "severity": severity,
+        "category": "reliability",
+        "affected_software": "OneDrive",
+        "product_idea": "Cloud sync that doesn't crash Explorer",
+        "workaround": None,
+        "existing_solutions": None,
+        "wtp_signal": None,
+    }
+
+
+def test_add_sighting_inserts_row(fresh_db, sample_post, sample_embedding,
+                                    embedding_to_bytes, now_iso):
+    import db
+    blob = embedding_to_bytes(sample_embedding)
+    post_id, pain_id = _seed_post_and_pain(db, fresh_db, sample_post, blob, now_iso)
+
+    db.add_sighting(pain_id, post_id, _make_sighting(), extracted_at=now_iso, db_path=fresh_db)
+
+    with db.get_db(fresh_db) as conn:
+        n = conn.execute("SELECT COUNT(*) FROM sightings").fetchone()[0]
+    assert n == 1
+
+
+def test_add_sighting_unique_per_pain_per_post(fresh_db, sample_post, sample_embedding,
+                                                 embedding_to_bytes, now_iso):
+    """Same (pain_point, post) pair can't be sighted twice."""
+    import db
+    blob = embedding_to_bytes(sample_embedding)
+    post_id, pain_id = _seed_post_and_pain(db, fresh_db, sample_post, blob, now_iso)
+
+    db.add_sighting(pain_id, post_id, _make_sighting(), extracted_at=now_iso, db_path=fresh_db)
+    with pytest.raises(sqlite3.IntegrityError):
+        db.add_sighting(pain_id, post_id, _make_sighting(), extracted_at=now_iso, db_path=fresh_db)
+
+
+def test_pain_point_aggregates_computed_on_read(fresh_db, sample_post, sample_embedding,
+                                                  embedding_to_bytes, now_iso):
+    """severity = AVG(sightings.severity), sighting_count = COUNT(*), last_seen = MAX(extracted_at)."""
+    import db
+    blob = embedding_to_bytes(sample_embedding)
+    post_id, pain_id = _seed_post_and_pain(db, fresh_db, sample_post, blob, now_iso)
+
+    # Add a second post so we can have two sightings for one pain
+    second_post = {**sample_post, "id": "def456",
+                   "url": sample_post["url"].replace("abc123", "def456")}
+    db.upsert_post(second_post, db_path=fresh_db)
+
+    db.add_sighting(pain_id, post_id, _make_sighting(severity=2),
+                    extracted_at="2026-05-01T10:00:00+00:00", db_path=fresh_db)
+    db.add_sighting(pain_id, second_post["id"], _make_sighting(severity=4),
+                    extracted_at="2026-05-04T10:00:00+00:00", db_path=fresh_db)
+
+    rows = db.get_pain_points(db_path=fresh_db)
+    assert len(rows) == 1
+    pp = rows[0]
+    assert pp["sighting_count"] == 2
+    assert abs(pp["severity"] - 3.0) < 0.001  # avg of 2 and 4
+    assert pp["last_seen"] == "2026-05-04T10:00:00+00:00"
+
+
+def test_pain_point_with_no_sightings_has_zero_count(fresh_db, sample_embedding,
+                                                       embedding_to_bytes, now_iso):
+    """Pain point with no sightings yet should report sighting_count=0, severity=None."""
+    import db
+    db.create_pain_point(
+        canonical_text="lonely pain",
+        category="other",
+        embedding=embedding_to_bytes(sample_embedding),
+        first_seen=now_iso,
+        db_path=fresh_db,
+    )
+    rows = db.get_pain_points(db_path=fresh_db)
+    assert len(rows) == 1
+    assert rows[0]["sighting_count"] == 0
+
+
+# ---------- Listing / sorting / pagination ----------
+
+def _seed_three_pains(db_module, db_path, embedding_to_bytes, sample_embedding):
+    """Three pain points with 1, 3, and 2 sightings (severities 5, 3, 4)."""
+    blob = embedding_to_bytes(sample_embedding)
+    pain_ids = []
+    for i, (canonical, sev_count) in enumerate([
+        ("pain A", [(5,)]),
+        ("pain B", [(3,), (3,), (3,)]),
+        ("pain C", [(4,), (4,)]),
+    ]):
+        pid = db_module.create_pain_point(
+            canonical_text=canonical,
+            category="other",
+            embedding=blob,
+            first_seen=f"2026-05-0{i+1}T00:00:00+00:00",
+            db_path=db_path,
+        )
+        pain_ids.append((pid, canonical, sev_count))
+
+    # For each, seed a post + N sightings
+    for i, (pid, canonical, sev_count) in enumerate(pain_ids):
+        for j, (sev,) in enumerate(sev_count):
+            post = {
+                "id": f"p{i}{j}",
+                "subreddit": "software",
+                "title": f"post {i}{j}",
+                "body": "",
+                "score": 0,
+                "num_comments": 0,
+                "url": f"https://reddit.com/x{i}{j}",
+                "created_utc": "2026-05-04T00:00:00+00:00",
+                "author": "u",
+                "vader_compound": 0.0,
+            }
+            db_module.upsert_post(post, db_path=db_path)
+            sighting = _make_sighting(severity=sev)
+            db_module.add_sighting(pid, post["id"], sighting,
+                                    extracted_at=f"2026-05-04T0{j}:00:00+00:00",
+                                    db_path=db_path)
+
+
+def test_get_pain_points_sort_by_sighting_count_desc(fresh_db, sample_embedding,
+                                                       embedding_to_bytes):
+    import db
+    _seed_three_pains(db, fresh_db, embedding_to_bytes, sample_embedding)
+    rows = db.get_pain_points(sort_by="sighting_count", order="desc", db_path=fresh_db)
+    counts = [r["sighting_count"] for r in rows]
+    assert counts == sorted(counts, reverse=True)
+    assert counts[0] == 3  # pain B
+
+
+def test_get_pain_points_sort_by_severity_desc(fresh_db, sample_embedding,
+                                                 embedding_to_bytes):
+    import db
+    _seed_three_pains(db, fresh_db, embedding_to_bytes, sample_embedding)
+    rows = db.get_pain_points(sort_by="severity", order="desc", db_path=fresh_db)
+    sevs = [r["severity"] for r in rows]
+    # pain A=5, pain C=4, pain B=3
+    assert sevs == [5, 4, 3]
+
+
+def test_get_pain_points_pagination(fresh_db, sample_embedding, embedding_to_bytes):
+    import db
+    _seed_three_pains(db, fresh_db, embedding_to_bytes, sample_embedding)
+    page1 = db.get_pain_points(limit=2, offset=0, db_path=fresh_db)
+    page2 = db.get_pain_points(limit=2, offset=2, db_path=fresh_db)
+    assert len(page1) == 2
+    assert len(page2) == 1
+    # No overlap
+    page1_ids = {r["id"] for r in page1}
+    page2_ids = {r["id"] for r in page2}
+    assert page1_ids.isdisjoint(page2_ids)
+
+
+def test_get_pain_points_empty_db(fresh_db):
+    import db
+    assert db.get_pain_points(db_path=fresh_db) == []
+
+
+# ---------- Scans ----------
+
+def test_create_scan_returns_int_id(fresh_db, now_iso):
+    import db
+    sid = db.create_scan({
+        "started_at": now_iso,
+        "subreddits": ["software"],
+        "keywords": ["frustrated"],
+        "posts_per_sub": 50,
+        "time_filter": "week",
+        "vader_threshold": -0.3,
+        "filter_mode": "compound",
+    }, db_path=fresh_db)
+    assert isinstance(sid, int) and sid > 0
+
+
+def test_update_scan_persists_changes(fresh_db, now_iso):
+    import db
+    sid = db.create_scan({
+        "started_at": now_iso,
+        "subreddits": ["software"],
+        "keywords": ["frustrated"],
+        "posts_per_sub": 50,
+        "time_filter": "week",
+        "vader_threshold": -0.3,
+        "filter_mode": "compound",
+    }, db_path=fresh_db)
+    db.update_scan(sid, {
+        "completed_at": now_iso,
+        "posts_fetched": 100,
+        "posts_after_vader": 30,
+        "pain_points_found": 50,
+        "new_pain_points": 40,
+        "matched_sightings": 10,
+        "status": "completed",
+    }, db_path=fresh_db)
+
+    scans = db.get_scans(limit=5, db_path=fresh_db)
+    assert len(scans) == 1
+    s = scans[0]
+    assert s["posts_fetched"] == 100
+    assert s["status"] == "completed"
+
+
+def test_get_scans_orders_by_recent_first(fresh_db):
+    import db
+    earlier = "2026-05-01T00:00:00+00:00"
+    later = "2026-05-04T00:00:00+00:00"
+    sid_earlier = db.create_scan({
+        "started_at": earlier, "subreddits": ["a"], "keywords": ["k"],
+        "posts_per_sub": 10, "time_filter": "week",
+        "vader_threshold": 0.0, "filter_mode": "none",
+    }, db_path=fresh_db)
+    sid_later = db.create_scan({
+        "started_at": later, "subreddits": ["a"], "keywords": ["k"],
+        "posts_per_sub": 10, "time_filter": "week",
+        "vader_threshold": 0.0, "filter_mode": "none",
+    }, db_path=fresh_db)
+
+    scans = db.get_scans(limit=5, db_path=fresh_db)
+    assert [s["id"] for s in scans] == [sid_later, sid_earlier]
+
+
+# ---------- Foreign keys ----------
+
+def test_add_sighting_with_missing_pain_point_raises(fresh_db, sample_post, now_iso):
+    import db
+    db.upsert_post(sample_post, db_path=fresh_db)
+    with pytest.raises(sqlite3.IntegrityError):
+        db.add_sighting(99999, sample_post["id"], _make_sighting(),
+                        extracted_at=now_iso, db_path=fresh_db)
+
+
+def test_add_sighting_with_missing_post_raises(fresh_db, sample_embedding,
+                                                 embedding_to_bytes, now_iso):
+    import db
+    pid = db.create_pain_point(
+        canonical_text="orphan", category="other",
+        embedding=embedding_to_bytes(sample_embedding),
+        first_seen=now_iso, db_path=fresh_db,
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        db.add_sighting(pid, "nonexistent_post_id", _make_sighting(),
+                        extracted_at=now_iso, db_path=fresh_db)
+
+
+# ---------- Edge cases ----------
+
+def test_long_post_body_round_trips(fresh_db, sample_post):
+    """SQLite TEXT has no practical length limit; verify a 10k-char body survives."""
+    import db
+    big_body = "x" * 10_000
+    post = {**sample_post, "body": big_body}
+    db.upsert_post(post, db_path=fresh_db)
+    with db.get_db(fresh_db) as conn:
+        body = conn.execute("SELECT body FROM posts WHERE id=?",
+                             (post["id"],)).fetchone()["body"]
+    assert len(body) == 10_000
+    assert body == big_body
+
+
+def test_iso_timestamp_round_trips(fresh_db, sample_embedding, embedding_to_bytes):
+    """Timestamps are stored as TEXT; verify they come back identical (no implicit conversion)."""
+    import db
+    ts = "2026-05-04T13:42:17.123456+00:00"
+    pid = db.create_pain_point(
+        canonical_text="ts test", category="other",
+        embedding=embedding_to_bytes(sample_embedding),
+        first_seen=ts, db_path=fresh_db,
+    )
+    detail = db.get_pain_point_detail(pid, db_path=fresh_db)
+    assert detail["first_seen"] == ts
