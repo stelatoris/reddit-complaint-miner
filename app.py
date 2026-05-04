@@ -269,124 +269,17 @@ def filter_by_sentiment(posts: list[dict], threshold: float, mode: str, emit: Ca
 
 # --- LLM Pain Point Extraction ---
 
-EXTRACTION_PROMPT = """You analyze a Reddit post to surface PRODUCT OPPORTUNITIES — pains, frustrations, blockers, or unmet needs that a software product could realistically solve. The goal is to give a builder ideas for what to build.
-
-CRITICAL: ALWAYS extract pain when it is described, regardless of post format.
-- Recommendation requests OFTEN contain rich pain when the poster explains why they need an alternative. Extract that pain.
-- "I built X" posts often describe the pain that motivated the build. Extract the pain, ignore the build.
-- "Help me with X" posts often describe broken software, unmet needs, or workarounds. Extract them.
-- Even venting posts contain pain — if behavior is named, extract it.
-
-post_intent is descriptive METADATA, not a gate. Even a `seek-recommendation` or `how-to` post can yield 5 pains.
-
-WHAT COUNTS AS A PAIN POINT (cast a wide net):
-- A workaround the user is doing because something is bad/missing
-- A bug, crash, or unreliable behavior
-- A pricing model that hurts them
-- A feature that's missing, hidden, or hard to find
-- A workflow that wastes time, requires too much manual effort, or fragments across tools
-- A trust/safety/security concern
-- An integration gap between two tools they use
-- A constraint that limits what they can do (no offline support, no batch, locked to one platform)
-- A real-world need that isn't being served by current tooling
-
-WHAT DOES NOT COUNT:
-- Pure abstract rant with no specific product or behavior ("Windows sucks")
-- Posts where you genuinely cannot identify what is broken or missing
-
-EXAMPLE 1 — promote-build with motivational pain (extract motivation, not the build)
-Title: I built a Markdown→PDF tool because Pandoc kept choking on emoji
-Body: Pandoc kept failing on emoji and required a full LaTeX install. Online converters had file size limits.
-Output: {{"pains":[{{"pain":"Pandoc fails when converting Markdown that contains emoji","category":"reliability","severity":3,"quote":"Pandoc kept failing on emoji","affected_software":"Pandoc","product_idea":"Robust Markdown→PDF converter that handles emoji without LaTeX"}},{{"pain":"Pandoc requires a full LaTeX install","category":"workflow","severity":2,"quote":"required a full LaTeX install","affected_software":"Pandoc","product_idea":"Self-contained Markdown→PDF tool with zero external deps"}}],"post_intent":"promote-build"}}
-
-EXAMPLE 2 — seek-recommendation WITH PAIN (extract the pain — this is the common trap)
-Title: Looking for a free curriculum for my kids — public school isn't working
-Body: K12 wasn't working for my 10yo who has ADHD and ODD. My 5yo is hard of hearing and public school doesn't accommodate them. Electric bills are up $30-50/month so we cannot afford paid curricula.
-Output: {{"pains":[{{"pain":"K12 doesn't accommodate kids with ADHD and ODD","category":"missing-feature","severity":4,"quote":"K12 ... really wasn't working","affected_software":"K12","product_idea":"Adaptive curriculum with built-in ADHD/ODD support"}},{{"pain":"Public school doesn't accommodate hard-of-hearing students","category":"missing-feature","severity":4,"quote":"public school isn't working at all","affected_software":"public school accommodations","product_idea":"Captioned, HOH-friendly remote learning platform"}},{{"pain":"Existing homeschool curricula are unaffordable for low-income families","category":"pricing","severity":4,"quote":"we cannot afford curriculums at all","affected_software":"homeschool curricula","product_idea":"Free, openly-licensed K-12 curriculum"}}],"post_intent":"seek-recommendation"}}
-
-EXAMPLE 3 — share-pain
-Title: Q-Dir flashes white every time I open a folder
-Body: It gets frustrating. The dev never responded to my email.
-Output: {{"pains":[{{"pain":"Q-Dir flashes a white screen briefly when opening folders","category":"reliability","severity":2,"quote":"flashes a white screen for a millisecond","affected_software":"Q-Dir","product_idea":"Dual-pane file explorer with no flash artifacts"}},{{"pain":"Q-Dir developer is unresponsive to bug reports","category":"support","severity":2,"quote":"didn't get anything back from him","affected_software":"Q-Dir","product_idea":null}}],"post_intent":"share-pain"}}
-
-EXAMPLE 4 — pure how-to with no pain (correctly returns nothing)
-Title: How do I set up MPRIS on Ubuntu?
-Body: I want to use it for media controls. Quick pointer welcome.
-Output: {{"pains":[],"post_intent":"how-to"}}
-
-EXAMPLE 5 — help-me post with embedded pain
-Title: 9th grader has 33 absences from anxiety. School won't record lectures.
-Body: He has morning anxiety attacks and can't get out of bed. School discontinued virtual classes in 2022. Recording lectures is against teacher contracts. Lectures and physics labs are completely forfeit. He's failing core classes.
-Output: {{"pains":[{{"pain":"School policy bans recording lectures, locking out students who miss class","category":"missing-feature","severity":4,"quote":"recording lectures is against teacher contracts","affected_software":"school lecture systems","product_idea":"Async lecture-capture platform that respects teacher IP/contracts"}},{{"pain":"Schools that discontinued virtual classes leave anxious/medical students with no path to attend","category":"missing-feature","severity":5,"quote":"They discontinued virtual classes in 2022","affected_software":"school virtual learning","product_idea":"Async/remote attendance system schools can adopt without contract changes"}},{{"pain":"Hands-on materials like physics labs are forfeit when student is absent — no remote alternative","category":"missing-feature","severity":4,"quote":"any in-class material (like a physics lab) are completely forfeit","affected_software":"school lab curriculum","product_idea":"Virtual physics lab software for absent/remote students"}}],"post_intent":"share-pain"}}
-
-RULES:
-1. Each pain references a specific product, behavior, or scenario (not just abstract feelings).
-2. Phrase the pain in the user's voice, present-tense.
-3. Multiple distinct pains in one post = multiple entries (don't merge into one).
-4. Categories — use exactly these: UX, pricing, missing-feature, reliability, workflow, performance, documentation, support, integration, security, other.
-5. Severity anchors: 1=minor annoyance, 2=inconvenient, 3=costs real time/money, 4=significant blocker, 5=data loss / financial harm / safety risk.
-6. affected_software = product name when possible ("K12", "Pandoc"), otherwise category ("homeschool curricula", "school lecture systems").
-7. product_idea = short description (≤15 words) of a software product that could solve this pain. Set to null ONLY when there is no realistic software fix (pure emotional support need, hardware issue, individual user error).
-
-Respond ONLY with one JSON object. No prose. No markdown fences.
-
-SCHEMA:
-{{"pains":[{{"pain":"...","category":"...","severity":1-5,"quote":"...","affected_software":"...","product_idea":"... or null"}}],"post_intent":"share-pain | seek-recommendation | promote-build | opinion | how-to | other"}}
-
-POST TO ANALYZE:
-Title: {title}
-Body: {body}
-Subreddit: r/{subreddit}"""
-
-
-VALID_CATEGORIES = {
-    "UX", "pricing", "missing-feature", "reliability", "workflow",
-    "performance", "documentation", "support", "integration", "security", "other",
-}
-VALID_INTENTS = {
-    "share-pain", "seek-recommendation", "promote-build",
-    "opinion", "how-to", "other",
-}
+# Prompt + JSON parse + normalize live in extraction.py so they can be unit-tested
+# without spinning up FastAPI or the Anthropic client. See tests/test_extraction.py.
+from extraction import (
+    EXTRACTION_PROMPT,
+    VALID_CATEGORIES,
+    VALID_INTENTS,
+    parse_llm_response,
+    normalize_extraction,
+)
 
 LLM_CONCURRENCY = 6  # parallel Claude calls
-
-
-def _normalize_extraction(parsed) -> tuple[list[dict], str]:
-    """Accept old (array) or new (object) response shapes; coerce to (pains, intent)."""
-    if isinstance(parsed, list):
-        return parsed, "other"
-    if not isinstance(parsed, dict):
-        return [], "other"
-    pains = parsed.get("pains")
-    if not isinstance(pains, list):
-        # Tolerate models that return a bare pain object.
-        pains = [parsed] if "pain" in parsed else []
-    intent = parsed.get("post_intent", "other")
-    if intent not in VALID_INTENTS:
-        intent = "other"
-    cleaned = []
-    for p in pains:
-        if not isinstance(p, dict):
-            continue
-        cat = (p.get("category") or "other").strip()
-        if cat == "ux":
-            cat = "UX"
-        if cat not in VALID_CATEGORIES:
-            cat = "other"
-        sev = p.get("severity", 3)
-        try:
-            sev = max(1, min(5, int(sev)))
-        except (TypeError, ValueError):
-            sev = 3
-        cleaned.append({
-            "pain": p.get("pain", "").strip(),
-            "category": cat,
-            "severity": sev,
-            "quote": (p.get("quote") or "").strip(),
-            "affected_software": (p.get("affected_software") or "").strip() or "unspecified",
-            "product_idea": p.get("product_idea") if p.get("product_idea") not in ("", "null", None) else None,
-        })
-    return cleaned, intent
 
 
 def extract_pain_points(posts: list[dict], model: str, emit: Callable) -> list[dict]:
@@ -430,11 +323,9 @@ def extract_pain_points(posts: list[dict], model: str, emit: Callable) -> list[d
                 max_tokens=2000,
                 messages=[{"role": "user", "content": prompt}],
             )
-            raw = response.content[0].text.strip()
-            raw_clean = re.sub(r"^```json?\s*", "", raw)
-            raw_clean = re.sub(r"\s*```$", "", raw_clean)
-            parsed = json.loads(raw_clean)
-            pains, intent = _normalize_extraction(parsed)
+            raw = response.content[0].text
+            parsed = parse_llm_response(raw)
+            pains, intent = normalize_extraction(parsed)
 
             emit({
                 "type": "llm_response",

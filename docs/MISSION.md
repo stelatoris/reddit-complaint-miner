@@ -127,8 +127,8 @@ _(empty)_
 
 ## Last Session Ended
 
-- **Completed:** v1 built and working. Reworked from PRAW to public JSON endpoints. Moved to AI-Apps. Designed v2 architecture. Dashboard mockup approved. Identified data gaps. Project memory scaffolded. Designed pain point dedup system (sentence embeddings + cosine similarity). Split data model into pain_points + sightings tables. **Module 1 (db.py) implemented test-first** — 25 pytest tests covering schema, posts upsert, pain_points + embedding round-trip, sightings with FK enforcement, compute-on-read aggregates (sighting_count, severity, last_seen), listing/sorting/pagination, scans, and edge cases. All passing.
-- **Next:** Module 2 — enrich extraction prompt with `workaround`, `existing_solutions`, `wtp_signal` fields. Module 3 — `embeddings.py` with sentence-transformers. Module 4 — wire DB + dedup into the pipeline. Modules 5–6 — pain points list view + scan history view.
+- **Completed:** v1 built and working. Reworked from PRAW to public JSON endpoints. Moved to AI-Apps. Designed v2 architecture. Dashboard mockup approved. Identified data gaps. Project memory scaffolded. Designed pain point dedup system (sentence embeddings + cosine similarity). Split data model into pain_points + sightings tables. **Module 1 (db.py)** implemented test-first — 25 tests, all passing. **Module 2 (extraction.py)** implemented test-first — 26 tests covering prompt safety, fence stripping, schema normalization, legacy/edge tolerance, and field coercion. Carved EXTRACTION_PROMPT, parse_llm_response, normalize_extraction out of app.py for testability; app.py shrunk from 770 to 663 lines. Prompt now requests `workaround`, `existing_solutions`, `wtp_signal` per pain. All 51 tests green.
+- **Next:** Module 3 — `embeddings.py` with sentence-transformers (cosine match, find_best_match, blob round-trip). Module 4 — wire DB + dedup into the pipeline. Modules 5–6 — pain points list view + scan history view.
 - **Blocked on:** Nothing.
 
 ---
@@ -152,3 +152,4 @@ Each module is independently testable. 1–3 are backend, 4–6 are frontend, 7 
 - **2026-05-04** — Project created. v1 complete (scan → markdown). v2 architecture designed. Project memory scaffolded.
 - **2026-05-04** — Designed pain point dedup system: sentence embeddings (all-MiniLM-L6-v2), cosine similarity matching, 0.82/0.75 thresholds. Split data model into pain_points + sightings. Documented build order.
 - **2026-05-04** — Module 1 (`db.py`) shipped test-first. Adopted TDD for all v2 modules going forward. Two architectural decisions logged that diverge from SPEC-V2: (1) compute pain_point aggregates on read instead of caching; (2) enforce SQLite foreign keys on every connection. Added `tests/` directory and `requirements-dev.txt` with pytest.
+- **2026-05-04** — Module 2 (`extraction.py`) shipped test-first. Carved prompt + parse + normalize out of app.py (770 → 663 lines). Added v2 fields `workaround`, `existing_solutions`, `wtp_signal` to the extraction schema with non-null examples in 3 of 5 few-shot demonstrations. 26 new tests, 51/51 passing total.
