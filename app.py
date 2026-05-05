@@ -7,6 +7,8 @@ No API keys needed for Reddit — uses public .json endpoints.
 
 import json
 import re
+import sqlite3
+import sys
 import time
 import queue
 import threading
@@ -44,6 +46,21 @@ with open(CONFIG_PATH) as f:
 
 claude = anthropic.Anthropic(api_key=CONFIG["anthropic"]["api_key"])
 vader = SentimentIntensityAnalyzer()
+
+# --- v2 persistence layer ---
+# DB + dedup are best-effort. If init fails we keep working in v1 (markdown-only) mode.
+import db
+from embeddings import embed_text, embedding_to_bytes
+from dedup import classify_pain_match
+
+DB_ENABLED = True
+try:
+    db.init_db()
+    print(f"[startup] DB initialised at {db.DEFAULT_DB_PATH}", file=sys.stderr)
+except Exception as _db_err:
+    print(f"[startup] DB init failed: {_db_err} — running v1 markdown-only mode",
+          file=sys.stderr)
+    DB_ENABLED = False
 
 # Reddit public JSON — no auth. Cloudflare blocks bot-pattern UAs (e.g. "foo:v1.0"),
 # so we use a browser UA. ~10 req/min by IP, hence the delay below.
@@ -108,6 +125,10 @@ def _format_event_for_log(ev: dict) -> str | None:
     if t == "llm_error":
         raw = f"  raw: {ev['raw'][:200]}" if ev.get("raw") else ""
         return f"  ✗ LLM error on \"{ev['title'][:80]}\": {ev['msg']}{raw}"
+    if t == "dedup":
+        sym = {"new": "✨", "matched": "🔁", "review": "❓"}.get(ev.get("action", ""), "·")
+        return (f"  {sym} {ev['action']:<8} sim={ev['similarity']:.3f} "
+                f"pp={ev['pain_point_id']} · {ev['pain'][:80]}")
     if t == "error":
         return f"✗ {ev['msg']}"
     if t == "done":
@@ -508,6 +529,88 @@ async def index(request: Request):
     })
 
 
+def _persist_and_dedup(results: list[dict], emit: Callable) -> dict:
+    """Walk extracted results, embed each pain, decide new/matched/review,
+    and write posts + sightings + (when new) pain_points to the DB.
+
+    Returns a counts dict {"new": int, "matched": int, "review": int}.
+    Errors are logged via emit() and do not abort the scan — DB writes are
+    best-effort so a transient failure can't kill the markdown output.
+    """
+    emit({
+        "type": "stage",
+        "stage": "dedup",
+        "msg": (f"Persisting {len(results)} posts and deduping "
+                f"{sum(len(r.get('pain_points', [])) for r in results)} pains"),
+    })
+    counts = {"new": 0, "matched": 0, "review": 0}
+
+    for post in results:
+        try:
+            db.upsert_post(post)
+        except Exception as e:
+            _log(emit, f"[dedup] upsert_post failed for {post.get('id','?')}: {e}", "error")
+            continue
+
+        for pain in post.get("pain_points", []):
+            try:
+                decision = classify_pain_match(pain["pain"], embed_text)
+                now_iso = datetime.now(timezone.utc).isoformat()
+
+                if decision["action"] == "new":
+                    pid = db.create_pain_point(
+                        canonical_text=pain["pain"],
+                        category=pain["category"],
+                        embedding=embedding_to_bytes(decision["embedding"]),
+                        first_seen=now_iso,
+                    )
+                    counts["new"] += 1
+                else:
+                    pid = decision["pain_point_id"]
+                    counts[decision["action"]] += 1
+
+                sighting = {
+                    "quote": pain.get("quote"),
+                    "pain_text": pain["pain"],
+                    "severity": pain["severity"],
+                    "category": pain["category"],
+                    "affected_software": pain.get("affected_software"),
+                    "product_idea": pain.get("product_idea"),
+                    "workaround": pain.get("workaround"),
+                    "existing_solutions": pain.get("existing_solutions"),
+                    "wtp_signal": pain.get("wtp_signal"),
+                }
+                try:
+                    db.add_sighting(pid, post["id"], sighting, extracted_at=now_iso)
+                except sqlite3.IntegrityError:
+                    # UNIQUE(pain_point_id, post_id) — same post already had a
+                    # sighting for this pain_point. Two extracted pains in one post
+                    # collapsed to the same canonical pain. Log and continue.
+                    _log(emit,
+                          f"[dedup] dup sighting skipped: pain_point {pid} already "
+                          f"sighted for post {post['id']}",
+                          "info")
+                    continue
+
+                emit({
+                    "type": "dedup",
+                    "action": decision["action"],
+                    "pain_point_id": pid,
+                    "similarity": decision["similarity"],
+                    "pain": pain["pain"],
+                    "post_id": post["id"],
+                })
+            except Exception as e:
+                _log(emit,
+                      f"[dedup] failed for pain '{pain.get('pain','?')[:60]}': {e}",
+                      "error")
+
+    emit({"type": "stage_done", "stage": "dedup",
+          "count": counts["new"] + counts["matched"] + counts["review"],
+          "new": counts["new"], "matched": counts["matched"], "review": counts["review"]})
+    return counts
+
+
 @app.post("/scan")
 async def run_scan(request: Request):
     """Run a complaint mining scan, streaming NDJSON events as the pipeline progresses."""
@@ -550,6 +653,22 @@ async def run_scan(request: Request):
                         pass
             q.put(event)
 
+        # Open a scan record up front so partial-run state is observable in the DB.
+        scan_id = None
+        if DB_ENABLED:
+            try:
+                scan_id = db.create_scan({
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                    "subreddits": subreddits,
+                    "keywords": keywords,
+                    "posts_per_sub": posts_per_sub,
+                    "time_filter": time_filter,
+                    "vader_threshold": vader_threshold,
+                    "filter_mode": filter_mode,
+                })
+            except Exception as e:
+                _log(emit, f"[scan] failed to create scan record: {e}", "warn")
+
         try:
             emit({
                 "type": "started",
@@ -562,6 +681,8 @@ async def run_scan(request: Request):
                 "dry_run": dry_run,
                 "model": model,
                 "log_filename": log_filename,
+                "scan_id": scan_id,
+                "db_enabled": DB_ENABLED,
             })
 
             posts = fetch_posts(subreddits, keywords, posts_per_sub, time_filter, emit)
@@ -575,6 +696,16 @@ async def run_scan(request: Request):
                 results = []
             else:
                 results = extract_pain_points(filtered, model, emit)
+
+            # --- v2 persistence + dedup ---
+            new_pp_count = 0
+            matched_count = 0
+            review_count = 0
+            if DB_ENABLED and not dry_run and results:
+                counts = _persist_and_dedup(results, emit)
+                new_pp_count = counts["new"]
+                matched_count = counts["matched"]
+                review_count = counts["review"]
 
             config_used = {
                 "subreddits": subreddits,
@@ -591,6 +722,21 @@ async def run_scan(request: Request):
             else:
                 md_content, filename = generate_markdown(results, config_used, date_slug)
 
+            # Close out the scan record with final stats.
+            if DB_ENABLED and scan_id is not None:
+                try:
+                    db.update_scan(scan_id, {
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                        "posts_fetched": total_fetched,
+                        "posts_after_vader": after_sentiment,
+                        "pain_points_found": sum(len(p.get("pain_points", [])) for p in results),
+                        "new_pain_points": new_pp_count,
+                        "matched_sightings": matched_count + review_count,
+                        "status": "completed",
+                    })
+                except Exception as e:
+                    _log(emit, f"[scan] failed to update scan record: {e}", "warn")
+
             emit({
                 "type": "done",
                 "dry_run": dry_run,
@@ -599,9 +745,13 @@ async def run_scan(request: Request):
                     "after_sentiment": after_sentiment,
                     "with_pain_points": len(results),
                     "total_pain_points": sum(len(p.get("pain_points", [])) for p in results),
+                    "new_pain_points": new_pp_count,
+                    "matched_sightings": matched_count,
+                    "review_sightings": review_count,
                 },
                 "filename": filename,
                 "log_filename": log_filename,
+                "scan_id": scan_id,
                 "markdown": md_content,
             })
         except Exception as e:

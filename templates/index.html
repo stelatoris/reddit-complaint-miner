@@ -691,6 +691,12 @@
           appendLog(html, 'error');
           break;
         }
+        case 'dedup': {
+          const sym = ({"new":"✨","matched":"🔁","review":"❓"}[ev.action] || "·");
+          const cls = ev.action === 'matched' ? 'pass' : (ev.action === 'review' ? 'warn' : 'extracted');
+          appendLog(`    ${sym} ${ev.action} sim=${ev.similarity.toFixed(3)} pp=${ev.pain_point_id} · ${escapeHtml(ev.pain.slice(0, 80))}`, cls);
+          break;
+        }
         case 'error':
           appendLog(`✗ ${escapeHtml(ev.msg)}`, 'error');
           break;
