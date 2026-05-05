@@ -408,6 +408,39 @@ def test_long_post_body_round_trips(fresh_db, sample_post):
     assert body == big_body
 
 
+def test_get_processed_post_ids_empty(fresh_db):
+    """No sightings yet → empty set."""
+    import db
+    assert db.get_processed_post_ids(db_path=fresh_db) == set()
+
+
+def test_get_processed_post_ids_returns_only_posts_with_sightings(
+    fresh_db, sample_post, sample_embedding, embedding_to_bytes, now_iso
+):
+    """A post that's been upserted but has no sightings is NOT in the set —
+    presence in the set means 'we extracted from this post already'."""
+    import db
+    # Post upserted but no sightings
+    db.upsert_post(sample_post, db_path=fresh_db)
+    assert db.get_processed_post_ids(db_path=fresh_db) == set()
+
+    # Add a pain_point + sighting linking to this post
+    blob = embedding_to_bytes(sample_embedding)
+    pain_id = db.create_pain_point(
+        canonical_text="test", category="other", embedding=blob,
+        first_seen=now_iso, db_path=fresh_db,
+    )
+    sighting = {
+        "quote": "q", "pain_text": "test", "severity": 3, "category": "other",
+        "affected_software": "x", "product_idea": None,
+        "workaround": None, "existing_solutions": None, "wtp_signal": None,
+    }
+    db.add_sighting(pain_id, sample_post["id"], sighting,
+                     extracted_at=now_iso, db_path=fresh_db)
+
+    assert db.get_processed_post_ids(db_path=fresh_db) == {sample_post["id"]}
+
+
 def test_iso_timestamp_round_trips(fresh_db, sample_embedding, embedding_to_bytes):
     """Timestamps are stored as TEXT; verify they come back identical (no implicit conversion)."""
     import db

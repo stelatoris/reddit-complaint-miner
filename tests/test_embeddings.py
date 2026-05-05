@@ -26,11 +26,15 @@ import pytest
 # ---------- Constants ----------
 
 def test_constants_present():
-    """The threshold + dimension constants live on the module so callers can import."""
+    """The threshold + dimension constants live on the module so callers can import.
+
+    Thresholds calibrated 2026-05-05 against r/software paraphrase data — see
+    docs/decisions/dedup-thresholds-tuning.md.
+    """
     import embeddings
     assert embeddings.EMBEDDING_DIM == 384
-    assert embeddings.AUTO_MERGE_THRESHOLD == 0.82
-    assert embeddings.REVIEW_THRESHOLD == 0.75
+    assert embeddings.AUTO_MERGE_THRESHOLD == 0.70
+    assert embeddings.REVIEW_THRESHOLD == 0.55
     # Review zone must sit below auto-merge — sanity check on the threshold ordering.
     assert embeddings.REVIEW_THRESHOLD < embeddings.AUTO_MERGE_THRESHOLD
 
@@ -187,8 +191,7 @@ def test_semantically_similar_strings_score_higher_than_unrelated(embedding_mode
         f"related={sim_related:.3f} unrelated={sim_unrelated:.3f}"
     )
     # Stronger: the related pair should clear the auto-merge bar; the unrelated
-    # pair should be well below it. If this fails, our 0.82 / 0.75 thresholds
-    # need recalibration before we wire dedup into the pipeline.
+    # pair should be well below it.
     from embeddings import AUTO_MERGE_THRESHOLD
     assert sim_related >= AUTO_MERGE_THRESHOLD, f"related sim {sim_related:.3f} below auto-merge"
     assert sim_unrelated < AUTO_MERGE_THRESHOLD, f"unrelated sim {sim_unrelated:.3f} above auto-merge"

@@ -697,6 +697,10 @@
           appendLog(`    ${sym} ${ev.action} sim=${ev.similarity.toFixed(3)} pp=${ev.pain_point_id} · ${escapeHtml(ev.pain.slice(0, 80))}`, cls);
           break;
         }
+        case 'post_skipped': {
+          appendLog(`  ⏩ skipped (already mined): ${escapeHtml(ev.title.slice(0, 100))}`, 'drop');
+          break;
+        }
         case 'error':
           appendLog(`✗ ${escapeHtml(ev.msg)}`, 'error');
           break;

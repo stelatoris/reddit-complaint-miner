@@ -7,7 +7,6 @@ No API keys needed for Reddit — uses public .json endpoints.
 
 import json
 import re
-import sqlite3
 import sys
 import time
 import queue
@@ -50,8 +49,7 @@ vader = SentimentIntensityAnalyzer()
 # --- v2 persistence layer ---
 # DB + dedup are best-effort. If init fails we keep working in v1 (markdown-only) mode.
 import db
-from embeddings import embed_text, embedding_to_bytes
-from dedup import classify_pain_match
+from pipeline import filter_already_extracted, persist_and_dedup
 
 DB_ENABLED = True
 try:
@@ -129,6 +127,8 @@ def _format_event_for_log(ev: dict) -> str | None:
         sym = {"new": "✨", "matched": "🔁", "review": "❓"}.get(ev.get("action", ""), "·")
         return (f"  {sym} {ev['action']:<8} sim={ev['similarity']:.3f} "
                 f"pp={ev['pain_point_id']} · {ev['pain'][:80]}")
+    if t == "post_skipped":
+        return f"  ⏩ skipped (already mined): {ev['title'][:90]}"
     if t == "error":
         return f"✗ {ev['msg']}"
     if t == "done":
@@ -529,88 +529,6 @@ async def index(request: Request):
     })
 
 
-def _persist_and_dedup(results: list[dict], emit: Callable) -> dict:
-    """Walk extracted results, embed each pain, decide new/matched/review,
-    and write posts + sightings + (when new) pain_points to the DB.
-
-    Returns a counts dict {"new": int, "matched": int, "review": int}.
-    Errors are logged via emit() and do not abort the scan — DB writes are
-    best-effort so a transient failure can't kill the markdown output.
-    """
-    emit({
-        "type": "stage",
-        "stage": "dedup",
-        "msg": (f"Persisting {len(results)} posts and deduping "
-                f"{sum(len(r.get('pain_points', [])) for r in results)} pains"),
-    })
-    counts = {"new": 0, "matched": 0, "review": 0}
-
-    for post in results:
-        try:
-            db.upsert_post(post)
-        except Exception as e:
-            _log(emit, f"[dedup] upsert_post failed for {post.get('id','?')}: {e}", "error")
-            continue
-
-        for pain in post.get("pain_points", []):
-            try:
-                decision = classify_pain_match(pain["pain"], embed_text)
-                now_iso = datetime.now(timezone.utc).isoformat()
-
-                if decision["action"] == "new":
-                    pid = db.create_pain_point(
-                        canonical_text=pain["pain"],
-                        category=pain["category"],
-                        embedding=embedding_to_bytes(decision["embedding"]),
-                        first_seen=now_iso,
-                    )
-                    counts["new"] += 1
-                else:
-                    pid = decision["pain_point_id"]
-                    counts[decision["action"]] += 1
-
-                sighting = {
-                    "quote": pain.get("quote"),
-                    "pain_text": pain["pain"],
-                    "severity": pain["severity"],
-                    "category": pain["category"],
-                    "affected_software": pain.get("affected_software"),
-                    "product_idea": pain.get("product_idea"),
-                    "workaround": pain.get("workaround"),
-                    "existing_solutions": pain.get("existing_solutions"),
-                    "wtp_signal": pain.get("wtp_signal"),
-                }
-                try:
-                    db.add_sighting(pid, post["id"], sighting, extracted_at=now_iso)
-                except sqlite3.IntegrityError:
-                    # UNIQUE(pain_point_id, post_id) — same post already had a
-                    # sighting for this pain_point. Two extracted pains in one post
-                    # collapsed to the same canonical pain. Log and continue.
-                    _log(emit,
-                          f"[dedup] dup sighting skipped: pain_point {pid} already "
-                          f"sighted for post {post['id']}",
-                          "info")
-                    continue
-
-                emit({
-                    "type": "dedup",
-                    "action": decision["action"],
-                    "pain_point_id": pid,
-                    "similarity": decision["similarity"],
-                    "pain": pain["pain"],
-                    "post_id": post["id"],
-                })
-            except Exception as e:
-                _log(emit,
-                      f"[dedup] failed for pain '{pain.get('pain','?')[:60]}': {e}",
-                      "error")
-
-    emit({"type": "stage_done", "stage": "dedup",
-          "count": counts["new"] + counts["matched"] + counts["review"],
-          "new": counts["new"], "matched": counts["matched"], "review": counts["review"]})
-    return counts
-
-
 @app.post("/scan")
 async def run_scan(request: Request):
     """Run a complaint mining scan, streaming NDJSON events as the pipeline progresses."""
@@ -688,6 +606,27 @@ async def run_scan(request: Request):
             posts = fetch_posts(subreddits, keywords, posts_per_sub, time_filter, emit)
             total_fetched = len(posts)
 
+            # Skip posts already mined in earlier scans (saves LLM calls,
+            # avoids dup-sighting churn on the UNIQUE(pain_point, post) constraint).
+            skipped_already_mined: list[dict] = []
+            if DB_ENABLED and posts:
+                posts, skipped_already_mined = filter_already_extracted(posts)
+                if skipped_already_mined:
+                    emit({
+                        "type": "stage",
+                        "stage": "skip",
+                        "msg": (f"Skipping {len(skipped_already_mined)} posts already "
+                                f"extracted in prior scans"),
+                    })
+                    for sp in skipped_already_mined:
+                        emit({
+                            "type": "post_skipped",
+                            "post_id": sp["id"],
+                            "title": sp["title"],
+                            "url": sp["url"],
+                            "reason": "already_extracted",
+                        })
+
             filtered = filter_by_sentiment(posts, vader_threshold, filter_mode, emit)
             after_sentiment = len(filtered)
 
@@ -702,7 +641,7 @@ async def run_scan(request: Request):
             matched_count = 0
             review_count = 0
             if DB_ENABLED and not dry_run and results:
-                counts = _persist_and_dedup(results, emit)
+                counts = persist_and_dedup(results, emit)
                 new_pp_count = counts["new"]
                 matched_count = counts["matched"]
                 review_count = counts["review"]

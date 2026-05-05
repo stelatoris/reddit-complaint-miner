@@ -6,6 +6,7 @@
 ## Decisions
 _Architectural and technical choices with reasoning._
 
+- [Lowered dedup thresholds from 0.82/0.75 to 0.70/0.55 based on real-data calibration](decisions/dedup-thresholds-tuning.md) — The original 0.82/0.75 thresholds were calibrated on a single contrived sentence pair; real r/software paraphrases score 0.70-0.75, so the strict thresholds caused obvious duplicates to be re-created. Lowered to 0.70 / 0.55.
 - [Enable SQLite foreign-key enforcement on every connection](decisions/sqlite-foreign-keys-enforced.md) — Every `get_db()` connection runs `PRAGMA foreign_keys = ON` so referential integrity is enforced — by default SQLite ignores `REFERENCES` clauses.
 - [Compute pain_point aggregates on read instead of caching them](decisions/compute-pain-point-aggregates-on-read.md) — `pain_points.severity` / `sighting_count` / `last_seen` are computed via SQL aggregates over `sightings` at query time, not cached on the row.
 - [Chose local sentence embeddings over LLM-based matching for pain point dedup](decisions/local-embeddings-for-dedup.md) — Sentence embeddings (all-MiniLM-L6-v2) give us cheap, fast semantic matching that doesn't require sending the growing pain point list to the LLM each scan.
@@ -17,4 +18,4 @@ _Non-obvious behavior of libraries, APIs, and tools._
 - [Reddit .json endpoints — Cloudflare bot detection](quirks/reddit-cloudflare-bot-detection.md) — Reddit's Cloudflare layer blocks bot User-Agents and flags reused HTTP connections across different subreddits; use a browser UA and a fresh httpx client per subreddit.
 
 ---
-**5 entries** · regenerate with `python3 ~/Documents/claude-workspace/scripts/regen-project-index.py .`
+**6 entries** · regenerate with `python3 ~/Documents/claude-workspace/scripts/regen-project-index.py .`

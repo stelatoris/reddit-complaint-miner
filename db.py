@@ -350,6 +350,20 @@ def update_scan(scan_id: int, updates: dict, db_path: str = DEFAULT_DB_PATH) -> 
         conn.commit()
 
 
+def get_processed_post_ids(db_path: str = DEFAULT_DB_PATH) -> set[str]:
+    """Return the set of post IDs that have at least one sighting linked to them.
+
+    Used by the pipeline to skip extraction on posts we've already mined,
+    avoiding wasted LLM calls when the same Reddit post appears in multiple
+    overlapping scans.
+    """
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT post_id FROM sightings"
+        ).fetchall()
+    return {r["post_id"] for r in rows}
+
+
 def get_scans(limit: int = 20, db_path: str = DEFAULT_DB_PATH) -> list[dict]:
     """Return recent scans, newest first by started_at."""
     with get_db(db_path) as conn:

@@ -123,21 +123,21 @@ def test_high_similarity_returns_matched(fresh_db):
 
 
 def test_review_similarity_returns_review(fresh_db):
-    """Existing pain with sim=0.78 → action='review' (below 0.82, above 0.75)."""
+    """Existing pain with sim=0.62 → action='review' (between 0.55 and 0.70)."""
     import db, dedup
     existing_id = _seed_pain_with_embedding(db, fresh_db, REF)
-    embed_fn = make_embed_fn({"new pain": vec_at_sim(0.78)})
+    embed_fn = make_embed_fn({"new pain": vec_at_sim(0.62)})
     result = dedup.classify_pain_match("new pain", embed_fn, db_path=fresh_db)
     assert result["action"] == "review"
     assert result["pain_point_id"] == existing_id
-    assert abs(result["similarity"] - 0.78) < 1e-3
+    assert abs(result["similarity"] - 0.62) < 1e-3
 
 
 def test_low_similarity_returns_new(fresh_db):
-    """Existing pain with sim=0.50 → action='new' (well below review threshold)."""
+    """Existing pain with sim=0.40 → action='new' (well below 0.55 review threshold)."""
     import db, dedup
     _seed_pain_with_embedding(db, fresh_db, REF)
-    embed_fn = make_embed_fn({"new pain": vec_at_sim(0.50)})
+    embed_fn = make_embed_fn({"new pain": vec_at_sim(0.40)})
     result = dedup.classify_pain_match("new pain", embed_fn, db_path=fresh_db)
     assert result["action"] == "new"
     assert result["pain_point_id"] is None
@@ -146,35 +146,35 @@ def test_low_similarity_returns_new(fresh_db):
 # ---------- Threshold boundaries (≥ inclusive) ----------
 
 def test_at_auto_merge_threshold_is_matched(fresh_db):
-    """sim = 0.82 (the AUTO_MERGE_THRESHOLD) → matched. >= is inclusive."""
+    """sim ≈ 0.70 (the AUTO_MERGE_THRESHOLD) → matched. >= is inclusive."""
     import db, dedup
     from embeddings import AUTO_MERGE_THRESHOLD
-    assert AUTO_MERGE_THRESHOLD == 0.82  # tests assume current value
+    assert AUTO_MERGE_THRESHOLD == 0.70  # tests assume current value
     existing_id = _seed_pain_with_embedding(db, fresh_db, REF)
-    # Use 0.821 to safely clear float-precision wobble at exact 0.82.
-    embed_fn = make_embed_fn({"new pain": vec_at_sim(0.821)})
+    # Use 0.701 to safely clear float-precision wobble at exact 0.70.
+    embed_fn = make_embed_fn({"new pain": vec_at_sim(0.701)})
     result = dedup.classify_pain_match("new pain", embed_fn, db_path=fresh_db)
     assert result["action"] == "matched"
     assert result["pain_point_id"] == existing_id
 
 
 def test_at_review_threshold_is_review(fresh_db):
-    """sim = 0.75 (the REVIEW_THRESHOLD) → review. >= inclusive."""
+    """sim ≈ 0.55 (the REVIEW_THRESHOLD) → review. >= inclusive."""
     import db, dedup
     from embeddings import REVIEW_THRESHOLD
-    assert REVIEW_THRESHOLD == 0.75
+    assert REVIEW_THRESHOLD == 0.55
     existing_id = _seed_pain_with_embedding(db, fresh_db, REF)
-    embed_fn = make_embed_fn({"new pain": vec_at_sim(0.751)})
+    embed_fn = make_embed_fn({"new pain": vec_at_sim(0.551)})
     result = dedup.classify_pain_match("new pain", embed_fn, db_path=fresh_db)
     assert result["action"] == "review"
     assert result["pain_point_id"] == existing_id
 
 
 def test_just_below_review_threshold_is_new(fresh_db):
-    """sim = 0.749 (just below REVIEW_THRESHOLD) → new."""
+    """sim ≈ 0.549 (just below REVIEW_THRESHOLD) → new."""
     import db, dedup
     _seed_pain_with_embedding(db, fresh_db, REF)
-    embed_fn = make_embed_fn({"new pain": vec_at_sim(0.749)})
+    embed_fn = make_embed_fn({"new pain": vec_at_sim(0.549)})
     result = dedup.classify_pain_match("new pain", embed_fn, db_path=fresh_db)
     assert result["action"] == "new"
     assert result["pain_point_id"] is None

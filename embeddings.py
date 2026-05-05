@@ -22,8 +22,14 @@ EMBEDDING_DIM = 384
 
 # Pair-similarity decision boundaries. ≥ AUTO_MERGE → same pain. ≥ REVIEW →
 # soft match (record the sighting, flag confidence). Below REVIEW → new pain.
-AUTO_MERGE_THRESHOLD = 0.82
-REVIEW_THRESHOLD = 0.75
+#
+# Calibrated against r/software scan-2 data (2026-05-05): paraphrases of the
+# same complaint with divergent vocabulary (e.g. "Claude Pro hits usage limits"
+# vs "Claude Max plan hits rate limits") score 0.70-0.75 with this 22M-param
+# model. The original 0.82/0.75 thresholds caused obvious duplicates to be
+# created as new pain_points. See docs/decisions/dedup-thresholds-tuning.md.
+AUTO_MERGE_THRESHOLD = 0.70
+REVIEW_THRESHOLD = 0.55
 
 _model = None
 
