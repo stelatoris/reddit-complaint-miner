@@ -56,6 +56,20 @@
       color: var(--text-dim);
     }
 
+    nav { display: flex; gap: 1rem; margin-left: auto; }
+    nav a {
+      color: var(--text-dim);
+      text-decoration: none;
+      padding: 0.3rem 0;
+      font-size: 0.9rem;
+      border-bottom: 2px solid transparent;
+    }
+    nav a:hover { color: var(--text); }
+    nav a.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
     /* --- Config Panel --- */
     .config-panel {
       background: var(--surface);
@@ -400,7 +414,11 @@
   <div class="container">
     <header>
       <h1>Reddit Complaint Miner</h1>
-      <span>PRAW + VADER + Claude Haiku</span>
+      <span>VADER + Claude Haiku · v2</span>
+      <nav>
+        <a href="/" class="{% if page == 'scan' %}active{% endif %}">Scan</a>
+        <a href="/pain-points" class="{% if page == 'pain-points' %}active{% endif %}">Pain Points</a>
+      </nav>
     </header>
 
     <!-- Config -->

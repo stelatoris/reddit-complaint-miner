@@ -51,10 +51,14 @@ vader = SentimentIntensityAnalyzer()
 import db
 from pipeline import filter_already_extracted, persist_and_dedup
 
+# Module-level DB path so tests can monkeypatch to a temp file. API endpoints
+# read this rather than db.DEFAULT_DB_PATH directly.
+DB_PATH = db.DEFAULT_DB_PATH
+
 DB_ENABLED = True
 try:
     db.init_db()
-    print(f"[startup] DB initialised at {db.DEFAULT_DB_PATH}", file=sys.stderr)
+    print(f"[startup] DB initialised at {DB_PATH}", file=sys.stderr)
 except Exception as _db_err:
     print(f"[startup] DB init failed: {_db_err} — running v1 markdown-only mode",
           file=sys.stderr)
@@ -524,9 +528,51 @@ async def index(request: Request):
     report_list = [{"name": r.name, "size": r.stat().st_size} for r in reports[:20]]
     return templates.TemplateResponse("index.html", {
         "request": request,
+        "page": "scan",
         "defaults": CONFIG["defaults"],
         "reports": report_list,
     })
+
+
+@app.get("/pain-points", response_class=HTMLResponse)
+async def pain_points_page(request: Request):
+    """Server-rendered shell. JS fetches /api/pain-points to populate the list."""
+    return templates.TemplateResponse("pain_points.html", {
+        "request": request,
+        "page": "pain-points",
+    })
+
+
+@app.get("/api/pain-points")
+async def api_list_pain_points(
+    sort_by: str = "sighting_count",
+    order: str = "desc",
+    limit: int = 100,
+    offset: int = 0,
+    category: str | None = None,
+    min_severity: float | None = None,
+):
+    try:
+        rows = db.get_pain_points(
+            sort_by=sort_by, order=order, limit=limit, offset=offset,
+            category=category, min_severity=min_severity, db_path=DB_PATH,
+        )
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return JSONResponse(rows)
+
+
+@app.get("/api/pain-points/{pain_point_id}")
+async def api_pain_point_detail(pain_point_id: int):
+    try:
+        return JSONResponse(db.get_pain_point_detail(pain_point_id, db_path=DB_PATH))
+    except KeyError:
+        return JSONResponse({"error": "pain point not found"}, status_code=404)
+
+
+@app.get("/api/scans")
+async def api_list_scans(limit: int = 20):
+    return JSONResponse(db.get_scans(limit=limit, db_path=DB_PATH))
 
 
 @app.post("/scan")

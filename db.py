@@ -189,12 +189,19 @@ def get_pain_points(
     order: str = "desc",
     limit: int = 100,
     offset: int = 0,
+    category: str | None = None,
+    min_severity: float | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> list[dict]:
     """Return active pain points with computed-on-read aggregates.
 
     Each row dict has: id, canonical_text, category, first_seen, status,
-    sighting_count, severity (avg or None), last_seen (max or None).
+    sighting_count, severity (avg or None), last_seen (max or None),
+    subreddit_spread (count of distinct subs across sightings).
+
+    Filters:
+      category: exact match on pain_points.category
+      min_severity: HAVING AVG(sightings.severity) >= value
     """
     if sort_by not in _SORT_EXPRS:
         raise ValueError(f"sort_by must be one of {list(_SORT_EXPRS)}")
@@ -202,6 +209,18 @@ def get_pain_points(
         raise ValueError("order must be 'asc' or 'desc'")
     sort_expr = _SORT_EXPRS[sort_by]
     direction = order.upper()
+
+    where_clauses = ["pp.status = 'active'"]
+    params: list = []
+    if category is not None:
+        where_clauses.append("pp.category = ?")
+        params.append(category)
+    where_sql = " AND ".join(where_clauses)
+
+    having_sql = ""
+    if min_severity is not None:
+        having_sql = "HAVING AVG(s.severity) >= ?"
+        params.append(min_severity)
 
     sql = f"""
         SELECT
@@ -212,16 +231,20 @@ def get_pain_points(
             pp.status,
             COUNT(s.id) AS sighting_count,
             AVG(s.severity) AS severity,
-            MAX(s.extracted_at) AS last_seen
+            MAX(s.extracted_at) AS last_seen,
+            COUNT(DISTINCT p.subreddit) AS subreddit_spread
         FROM pain_points pp
         LEFT JOIN sightings s ON s.pain_point_id = pp.id
-        WHERE pp.status = 'active'
+        LEFT JOIN posts p ON p.id = s.post_id
+        WHERE {where_sql}
         GROUP BY pp.id
+        {having_sql}
         ORDER BY {sort_expr} {direction}
         LIMIT ? OFFSET ?
     """
+    params.extend([limit, offset])
     with get_db(db_path) as conn:
-        rows = conn.execute(sql, (limit, offset)).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
 
 

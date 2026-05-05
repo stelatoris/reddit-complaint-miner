@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pain Points — Reddit Complaint Miner</title>
+  <script src="https://cdn.jsdelivr.net/npm/marked@13.0.3/marked.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f0f0f;
+      --surface: #1a1a1a;
+      --surface2: #242424;
+      --border: #333;
+      --text: #e0e0e0;
+      --text-dim: #888;
+      --accent: #ff6b35;
+      --accent-dim: #ff6b3533;
+      --green: #4caf50;
+      --red: #ef5350;
+      --blue: #42a5f5;
+      --warn: #ffb74d;
+      --radius: 8px;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .container { max-width: 1100px; margin: 0 auto; padding: 2rem 1.5rem; }
+
+    /* Header + nav */
+    header {
+      display: flex;
+      align-items: baseline;
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1rem;
+    }
+    header h1 { font-size: 1.4rem; font-weight: 600; color: var(--accent); }
+    nav { display: flex; gap: 1rem; margin-left: auto; }
+    nav a {
+      color: var(--text-dim);
+      text-decoration: none;
+      padding: 0.3rem 0;
+      font-size: 0.9rem;
+      border-bottom: 2px solid transparent;
+    }
+    nav a:hover { color: var(--text); }
+    nav a.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
+    /* Stats bar */
+    .stats-bar {
+      display: flex;
+      gap: 1.5rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem 1.5rem;
+      margin-bottom: 1.25rem;
+      font-size: 0.85rem;
+    }
+    .stat-item strong { color: var(--accent); font-size: 1.4rem; display: block; }
+    .stat-item span { color: var(--text-dim); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.05em; }
+
+    /* Filters */
+    .filters {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-bottom: 1.25rem;
+      padding: 0.75rem 1rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    .filters label {
+      font-size: 0.75rem;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .filters select, .filters input {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      padding: 0.35rem 0.6rem;
+      font-size: 0.85rem;
+      font-family: inherit;
+    }
+    .filters select:focus, .filters input:focus { outline: none; border-color: var(--accent); }
+    .filters button {
+      margin-left: auto;
+      background: var(--surface2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.35rem 0.8rem;
+      font-size: 0.8rem;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .filters button:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* Cards */
+    .pain-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.1rem 1.25rem;
+      margin-bottom: 0.75rem;
+      cursor: pointer;
+      transition: border-color 0.15s, transform 0.05s;
+    }
+    .pain-card:hover { border-color: var(--accent-dim); }
+    .pain-card:active { transform: translateY(1px); }
+    .pain-card h3 {
+      font-size: 1rem;
+      font-weight: 500;
+      margin-bottom: 0.5rem;
+      color: var(--text);
+    }
+    .pain-meta {
+      display: flex;
+      gap: 1.25rem;
+      flex-wrap: wrap;
+      font-size: 0.78rem;
+      color: var(--text-dim);
+    }
+    .pain-meta strong { color: var(--text); font-weight: 600; }
+    .pain-bar {
+      display: inline-block;
+      width: 80px;
+      height: 6px;
+      background: var(--surface2);
+      border-radius: 3px;
+      vertical-align: middle;
+      overflow: hidden;
+      margin-right: 0.4rem;
+    }
+    .pain-bar > div { height: 100%; background: var(--accent); }
+    .category-badge {
+      display: inline-block;
+      padding: 0.1rem 0.5rem;
+      background: var(--accent-dim);
+      color: var(--accent);
+      font-size: 0.7rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      border-radius: 3px;
+    }
+
+    .empty, .loading {
+      text-align: center;
+      padding: 3rem 1rem;
+      color: var(--text-dim);
+      font-size: 0.9rem;
+    }
+
+    /* Detail modal */
+    .modal-backdrop {
+      position: fixed; inset: 0;
+      background: rgba(0, 0, 0, 0.75);
+      display: none;
+      align-items: flex-start;
+      justify-content: center;
+      padding: 3rem 1rem;
+      overflow-y: auto;
+      z-index: 100;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      max-width: 800px;
+      width: 100%;
+      padding: 1.5rem;
+    }
+    .modal h2 {
+      font-size: 1.1rem;
+      color: var(--accent);
+      margin-bottom: 0.8rem;
+    }
+    .modal .close-btn {
+      float: right;
+      background: none;
+      border: none;
+      color: var(--text-dim);
+      cursor: pointer;
+      font-size: 1.4rem;
+      line-height: 1;
+    }
+    .modal .close-btn:hover { color: var(--text); }
+    .sighting {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.8rem 1rem;
+      margin-bottom: 0.75rem;
+      font-size: 0.85rem;
+    }
+    .sighting .src {
+      color: var(--blue);
+      font-size: 0.78rem;
+      margin-bottom: 0.4rem;
+    }
+    .sighting .src a { color: inherit; text-decoration: none; }
+    .sighting .src a:hover { text-decoration: underline; }
+    .sighting .quote { color: var(--text-dim); font-style: italic; margin: 0.3rem 0; }
+    .sighting .meta { font-size: 0.72rem; color: var(--text-dim); margin-top: 0.3rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Reddit Complaint Miner</h1>
+      <nav>
+        <a href="/" class="{% if page == 'scan' %}active{% endif %}">Scan</a>
+        <a href="/pain-points" class="{% if page == 'pain-points' %}active{% endif %}">Pain Points</a>
+      </nav>
+    </header>
+
+    <!-- Stats -->
+    <div class="stats-bar" id="statsBar">
+      <div class="stat-item"><strong id="statTotal">—</strong><span>Total pains</span></div>
+      <div class="stat-item"><strong id="statHigh">—</strong><span>Severity ≥ 4</span></div>
+      <div class="stat-item"><strong id="statRecent">—</strong><span>Most-sighted</span></div>
+      <div class="stat-item"><strong id="statCategories">—</strong><span>Categories</span></div>
+    </div>
+
+    <!-- Filters -->
+    <div class="filters">
+      <label>Category</label>
+      <select id="filterCategory">
+        <option value="">All</option>
+        <option>UX</option>
+        <option>pricing</option>
+        <option>missing-feature</option>
+        <option>reliability</option>
+        <option>workflow</option>
+        <option>performance</option>
+        <option>documentation</option>
+        <option>support</option>
+        <option>integration</option>
+        <option>security</option>
+        <option>other</option>
+      </select>
+
+      <label>Min severity</label>
+      <select id="filterMinSev">
+        <option value="">Any</option>
+        <option value="2">2+</option>
+        <option value="3">3+</option>
+        <option value="4">4+</option>
+        <option value="5">5</option>
+      </select>
+
+      <label>Sort by</label>
+      <select id="sortBy">
+        <option value="sighting_count">Most sightings</option>
+        <option value="severity">Highest severity</option>
+        <option value="last_seen">Most recent</option>
+        <option value="first_seen">Oldest</option>
+      </select>
+
+      <button onclick="reload()">Reload</button>
+    </div>
+
+    <div id="painList" class="loading">Loading…</div>
+  </div>
+
+  <!-- Detail modal -->
+  <div class="modal-backdrop" id="modal" onclick="if(event.target===this) closeModal()">
+    <div class="modal">
+      <button class="close-btn" onclick="closeModal()">×</button>
+      <h2 id="modalTitle">…</h2>
+      <div id="modalBody"></div>
+    </div>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+    let pains = [];
+
+    async function reload() {
+      $('painList').className = 'loading';
+      $('painList').textContent = 'Loading…';
+      const params = new URLSearchParams();
+      params.set('sort_by', $('sortBy').value);
+      params.set('order', 'desc');
+      params.set('limit', '200');
+      const cat = $('filterCategory').value;
+      if (cat) params.set('category', cat);
+      const ms = $('filterMinSev').value;
+      if (ms) params.set('min_severity', ms);
+
+      try {
+        const res = await fetch('/api/pain-points?' + params.toString());
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          $('painList').className = 'empty';
+          $('painList').textContent = err.error || `HTTP ${res.status}`;
+          return;
+        }
+        pains = await res.json();
+        renderStats();
+        renderList();
+      } catch (e) {
+        $('painList').className = 'empty';
+        $('painList').textContent = 'Error: ' + e.message;
+      }
+    }
+
+    function renderStats() {
+      $('statTotal').textContent = pains.length;
+      const high = pains.filter(p => (p.severity || 0) >= 4).length;
+      $('statHigh').textContent = high;
+      const top = pains.slice().sort((a, b) => b.sighting_count - a.sighting_count)[0];
+      $('statRecent').textContent = top ? top.sighting_count : 0;
+      const cats = new Set(pains.map(p => p.category));
+      $('statCategories').textContent = cats.size;
+    }
+
+    function renderList() {
+      const list = $('painList');
+      list.className = '';
+      if (pains.length === 0) {
+        list.className = 'empty';
+        list.textContent = 'No pain points match these filters yet.';
+        return;
+      }
+      const maxCount = Math.max(...pains.map(p => p.sighting_count || 1));
+      list.innerHTML = pains.map(p => {
+        const sev = p.severity != null ? p.severity.toFixed(1) : '—';
+        const lastSeen = p.last_seen ? p.last_seen.slice(0, 10) : '—';
+        const firstSeen = p.first_seen ? p.first_seen.slice(0, 10) : '—';
+        const barPct = Math.round(((p.sighting_count || 0) / maxCount) * 100);
+        return `
+          <div class="pain-card" onclick="openDetail(${p.id})">
+            <h3>${escapeHtml(p.canonical_text)}</h3>
+            <div class="pain-meta">
+              <span><span class="pain-bar"><div style="width:${barPct}%"></div></span><strong>${p.sighting_count}</strong> sightings</span>
+              <span>Severity <strong>${sev}/5</strong></span>
+              <span class="category-badge">${escapeHtml(p.category)}</span>
+              <span>Subs: <strong>${p.subreddit_spread ?? 0}</strong></span>
+              <span>First: ${firstSeen}</span>
+              <span>Last: ${lastSeen}</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function openDetail(id) {
+      $('modal').classList.add('open');
+      $('modalTitle').textContent = '…';
+      $('modalBody').innerHTML = '<p style="color:var(--text-dim);font-size:0.85rem;">Loading…</p>';
+      try {
+        const res = await fetch('/api/pain-points/' + id);
+        if (!res.ok) {
+          $('modalBody').textContent = 'HTTP ' + res.status;
+          return;
+        }
+        const d = await res.json();
+        $('modalTitle').textContent = d.canonical_text;
+        const sightings = d.sightings.map(s => `
+          <div class="sighting">
+            <div class="src">
+              r/${escapeHtml(s.subreddit)} ·
+              <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener">${escapeHtml(s.post_title || '')}</a>
+              · ↑${s.score} · ${s.num_comments}c
+            </div>
+            ${s.quote ? `<div class="quote">"${escapeHtml(s.quote)}"</div>` : ''}
+            <div>${escapeHtml(s.pain_text)}</div>
+            ${s.product_idea ? `<div style="margin-top:0.4rem;color:var(--green);font-size:0.82rem;">💡 ${escapeHtml(s.product_idea)}</div>` : ''}
+            ${s.workaround ? `<div style="margin-top:0.3rem;font-size:0.78rem;"><strong style="color:var(--text-dim);">Workaround:</strong> ${escapeHtml(s.workaround)}</div>` : ''}
+            ${s.existing_solutions ? `<div style="font-size:0.78rem;"><strong style="color:var(--text-dim);">Existing solutions:</strong> ${escapeHtml(s.existing_solutions)}</div>` : ''}
+            ${s.wtp_signal ? `<div style="font-size:0.78rem;"><strong style="color:var(--text-dim);">WTP signal:</strong> ${escapeHtml(s.wtp_signal)}</div>` : ''}
+            <div class="meta">
+              [${escapeHtml(s.category)} · ${s.severity}/5] · affected: ${escapeHtml(s.affected_software || '?')}
+              · ${s.extracted_at?.slice(0, 10)}
+            </div>
+          </div>
+        `).join('');
+        $('modalBody').innerHTML = `
+          <div style="margin-bottom:1rem;font-size:0.85rem;color:var(--text-dim);">
+            <strong style="color:var(--text);">${d.sighting_count}</strong> sightings ·
+            avg severity <strong style="color:var(--text);">${d.severity?.toFixed(2) ?? '—'}/5</strong> ·
+            category <span class="category-badge">${escapeHtml(d.category)}</span>
+          </div>
+          ${sightings}
+        `;
+      } catch (e) {
+        $('modalBody').textContent = 'Error: ' + e.message;
+      }
+    }
+
+    function closeModal() { $('modal').classList.remove('open'); }
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
+
+    ['filterCategory', 'filterMinSev', 'sortBy'].forEach(id => $(id).addEventListener('change', reload));
+    reload();
+  </script>
+</body>
+</html>
