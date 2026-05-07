@@ -15,7 +15,13 @@ _Architectural and technical choices with reasoning._
 ## Quirks
 _Non-obvious behavior of libraries, APIs, and tools._
 
+- [`all-MiniLM-L6-v2` loses paraphrases when surface lexicon diverges](quirks/all-minilm-paraphrase-limits.md) — The 22M-param all-MiniLM-L6-v2 model scores semantically-identical paraphrases as low as 0.41 cosine when the wording uses different vocabulary; it's not a code bug, it's the model's actual ceiling.
 - [Reddit .json endpoints — Cloudflare bot detection](quirks/reddit-cloudflare-bot-detection.md) — Reddit's Cloudflare layer blocks bot User-Agents and flags reused HTTP connections across different subreddits; use a browser UA and a fresh httpx client per subreddit.
 
+## Recipes
+_Verified workflows and how-to procedures._
+
+- [TDD loop for v2 modules](recipes/tdd-loop-for-v2-modules.md) — Hasan wants every new v2 module built test-first; the project pattern is plan tests → write tests → RED → implement → GREEN → smoke-test → update MISSION → commit → regen INDEX.
+
 ---
-**6 entries** · regenerate with `python3 ~/Documents/claude-workspace/scripts/regen-project-index.py .`
+**8 entries** · regenerate with `python3 ~/Documents/claude-workspace/scripts/regen-project-index.py .`
