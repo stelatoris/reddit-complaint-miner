@@ -144,12 +144,37 @@ def _format_event_for_log(ev: dict) -> str | None:
     return None
 
 
+def build_keyword_query(keywords: list[str]) -> str:
+    """Build a Reddit search query from a keyword list, OR-joined.
+
+    Multi-word phrases are quoted so Reddit's Lucene parser treats them as a
+    single phrase term instead of splitting them into independent OR-tokens.
+    See docs/quirks/reddit-search-multiword-keywords.md.
+    """
+    parts: list[str] = []
+    for kw in keywords:
+        if not isinstance(kw, str):
+            continue
+        s = kw.strip()
+        if not s:
+            continue
+        # Already-quoted phrases are passed through as-is.
+        if s.startswith('"') and s.endswith('"'):
+            parts.append(s)
+            continue
+        if " " in s:
+            parts.append(f'"{s}"')
+        else:
+            parts.append(s)
+    return " OR ".join(parts)
+
+
 def fetch_posts(subreddits: list[str], keywords: list[str], posts_per_sub: int, time_filter: str, emit: Callable) -> list[dict]:
     """Fetch posts from Reddit using public .json endpoints. No API key needed."""
     emit({"type": "stage", "stage": "fetch", "msg": f"Fetching from {len(subreddits)} subreddits (keywords: {len(keywords)}, time: {time_filter}, target: {posts_per_sub}/sub)"})
     posts = []
     seen_ids = set()
-    keyword_query = " OR ".join(keywords)
+    keyword_query = build_keyword_query(keywords)
 
     # NOTE: Cloudflare flags reused connections to .json endpoints across multiple
     # subs as bot traffic (200 on the first, 403 on the rest). Use a fresh client
@@ -189,6 +214,14 @@ def fetch_posts(subreddits: list[str], keywords: list[str], posts_per_sub: int, 
                     children = data.get("data", {}).get("children", [])
 
                     if not children:
+                        # Pagination exhaust is normal; an empty *first* page is suspicious
+                        # (Reddit silently dropped the query, Cloudflare blip, or genuinely
+                        # no matches). Leave a breadcrumb so 0-result scans aren't silent.
+                        if after is None:
+                            _log(emit,
+                                 f"  r/{sub_name}: search returned 0 results — try fewer "
+                                 f"keywords, a longer time range, or a different subreddit",
+                                 "warn")
                         break
 
                     for child in children:
@@ -573,6 +606,53 @@ async def api_pain_point_detail(pain_point_id: int):
 @app.get("/api/scans")
 async def api_list_scans(limit: int = 20):
     return JSONResponse(db.get_scans(limit=limit, db_path=DB_PATH))
+
+
+@app.get("/api/saved-subreddits")
+async def api_list_saved_subreddits():
+    return JSONResponse(db.list_saved_subreddits(db_path=DB_PATH))
+
+
+@app.post("/api/saved-subreddits")
+async def api_add_saved_subreddit(request: Request):
+    """Accepts {name: str} or {names: [str]} so the UI can save the whole field at once."""
+    body = await request.json()
+    names = body.get("names")
+    if names is None:
+        single = body.get("name")
+        if single is None:
+            return JSONResponse({"error": "name or names required"}, status_code=400)
+        names = [single]
+    if not isinstance(names, list) or not names:
+        return JSONResponse({"error": "names must be a non-empty list"}, status_code=400)
+
+    added: list[str] = []
+    for raw in names:
+        try:
+            db.add_saved_subreddit(raw, db_path=DB_PATH)
+        except ValueError:
+            # Skip blanks/junk in batch; only fail the whole call if everything was junk.
+            continue
+        added.append(db._normalize_subreddit(raw))
+    if not added:
+        return JSONResponse({"error": "no valid subreddit names"}, status_code=400)
+    if len(added) == 1:
+        return JSONResponse({"name": added[0]})
+    return JSONResponse({"added": added})
+
+
+@app.delete("/api/saved-subreddits/{name:path}")
+async def api_remove_saved_subreddit(name: str):
+    try:
+        db.remove_saved_subreddit(name, db_path=DB_PATH)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/last-subreddits")
+async def api_last_subreddits():
+    return JSONResponse({"subreddits": db.get_last_subreddits(db_path=DB_PATH)})
 
 
 @app.post("/scan")

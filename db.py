@@ -81,6 +81,11 @@ CREATE TABLE IF NOT EXISTS scans (
     status TEXT DEFAULT 'running'
 );
 
+CREATE TABLE IF NOT EXISTS saved_subreddits (
+    name TEXT PRIMARY KEY,
+    added_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_sightings_pain_point ON sightings(pain_point_id);
 CREATE INDEX IF NOT EXISTS idx_sightings_post ON sightings(post_id);
 CREATE INDEX IF NOT EXISTS idx_pain_points_status ON pain_points(status);
@@ -385,6 +390,70 @@ def get_processed_post_ids(db_path: str = DEFAULT_DB_PATH) -> set[str]:
             "SELECT DISTINCT post_id FROM sightings"
         ).fetchall()
     return {r["post_id"] for r in rows}
+
+
+def get_last_subreddits(db_path: str = DEFAULT_DB_PATH) -> list[str]:
+    """Return the subreddits list from the most recent scan, or [] if none yet.
+
+    Drives the "pre-fill the form with last-used subs" UX.
+    """
+    with get_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT subreddits FROM scans ORDER BY started_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+    if row is None:
+        return []
+    try:
+        return json.loads(row["subreddits"])
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
+# ---------- Saved subreddits (persistent library) ----------
+
+def _normalize_subreddit(name: str) -> str:
+    """Lowercase, strip whitespace, strip leading 'r/' or '/r/'. Raise on empty."""
+    if not isinstance(name, str):
+        raise ValueError("subreddit name must be a string")
+    n = name.strip().lower()
+    if n.startswith("/r/"):
+        n = n[3:]
+    elif n.startswith("r/"):
+        n = n[2:]
+    n = n.strip("/").strip()
+    if not n:
+        raise ValueError("subreddit name is empty after normalization")
+    return n
+
+
+def add_saved_subreddit(name: str, db_path: str = DEFAULT_DB_PATH) -> None:
+    """Insert into the saved library. Idempotent (INSERT OR IGNORE on PK)."""
+    from datetime import datetime, timezone
+    n = _normalize_subreddit(name)
+    added_at = datetime.now(timezone.utc).isoformat()
+    with get_db(db_path) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO saved_subreddits (name, added_at) VALUES (?, ?)",
+            (n, added_at),
+        )
+        conn.commit()
+
+
+def list_saved_subreddits(db_path: str = DEFAULT_DB_PATH) -> list[dict]:
+    """Return the saved library as [{name, added_at}, ...] sorted by name."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT name, added_at FROM saved_subreddits ORDER BY name ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def remove_saved_subreddit(name: str, db_path: str = DEFAULT_DB_PATH) -> None:
+    """Remove a sub from the library. No-op if missing."""
+    n = _normalize_subreddit(name)
+    with get_db(db_path) as conn:
+        conn.execute("DELETE FROM saved_subreddits WHERE name = ?", (n,))
+        conn.commit()
 
 
 def get_scans(limit: int = 20, db_path: str = DEFAULT_DB_PATH) -> list[dict]:

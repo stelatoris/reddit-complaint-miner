@@ -14,6 +14,47 @@ from datetime import datetime, timezone
 import pytest
 
 
+# ---------- build_keyword_query ----------
+#
+# Reddit's search uses Lucene-style parsing: bare `wish there was OR ...`
+# tokenizes into many one-word OR-terms (the multi-word intent is lost).
+# build_keyword_query must quote any phrase containing whitespace so that
+# `"wish there was"` is sent as a single phrase term.
+
+def test_build_keyword_query_single_words_unquoted():
+    from app import build_keyword_query
+    assert build_keyword_query(["broken", "terrible", "sucks"]) == "broken OR terrible OR sucks"
+
+
+def test_build_keyword_query_quotes_multiword_phrases():
+    from app import build_keyword_query
+    q = build_keyword_query(["broken", "wish there was", "sucks", "waste of time"])
+    assert q == 'broken OR "wish there was" OR sucks OR "waste of time"'
+
+
+def test_build_keyword_query_strips_whitespace_before_classifying():
+    """A keyword like `  broken  ` is a single word once trimmed and stays unquoted."""
+    from app import build_keyword_query
+    assert build_keyword_query(["  broken  ", "  fed up  "]) == 'broken OR "fed up"'
+
+
+def test_build_keyword_query_does_not_double_quote_already_quoted_terms():
+    """If a user pre-quotes a phrase, we don't wrap it again."""
+    from app import build_keyword_query
+    q = build_keyword_query(['"already quoted"', "plain"])
+    assert q == '"already quoted" OR plain'
+
+
+def test_build_keyword_query_skips_empty_entries():
+    from app import build_keyword_query
+    assert build_keyword_query(["broken", "", "  ", "sucks"]) == "broken OR sucks"
+
+
+def test_build_keyword_query_empty_list_returns_empty_string():
+    from app import build_keyword_query
+    assert build_keyword_query([]) == ""
+
+
 @pytest.fixture
 def api_client(tmp_path, monkeypatch):
     """TestClient backed by a fresh per-test SQLite DB.
@@ -281,3 +322,99 @@ def test_pain_points_html_page_returns_200(api_client):
     r = client.get("/pain-points")
     assert r.status_code == 200
     assert "Pain Points" in r.text or "pain-points" in r.text
+
+
+# ---------- Saved subreddits API ----------
+
+def test_saved_subreddits_empty(api_client):
+    client, _ = api_client
+    r = client.get("/api/saved-subreddits")
+    assert r.status_code == 200
+    assert r.json() == []
+
+
+def test_saved_subreddits_post_then_list(api_client):
+    client, _ = api_client
+    r = client.post("/api/saved-subreddits", json={"name": "software"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body.get("name") == "software"
+
+    r = client.get("/api/saved-subreddits")
+    items = r.json()
+    assert [i["name"] for i in items] == ["software"]
+    assert items[0]["added_at"]
+
+
+def test_saved_subreddits_post_normalizes(api_client):
+    client, _ = api_client
+    client.post("/api/saved-subreddits", json={"name": "  R/Startups  "})
+    items = client.get("/api/saved-subreddits").json()
+    assert [i["name"] for i in items] == ["startups"]
+
+
+def test_saved_subreddits_post_accepts_batch(api_client):
+    """Batch POST so the UI can save the entire field in one call."""
+    client, _ = api_client
+    r = client.post("/api/saved-subreddits", json={"names": ["software", "r/SaaS", "startups"]})
+    assert r.status_code == 200
+    items = client.get("/api/saved-subreddits").json()
+    assert [i["name"] for i in items] == ["saas", "software", "startups"]
+
+
+def test_saved_subreddits_post_rejects_empty(api_client):
+    client, _ = api_client
+    r = client.post("/api/saved-subreddits", json={"name": ""})
+    assert r.status_code == 400
+    r = client.post("/api/saved-subreddits", json={})
+    assert r.status_code == 400
+
+
+def test_saved_subreddits_delete(api_client):
+    client, _ = api_client
+    client.post("/api/saved-subreddits", json={"name": "software"})
+    client.post("/api/saved-subreddits", json={"name": "startups"})
+    r = client.delete("/api/saved-subreddits/software")
+    assert r.status_code == 200
+    items = client.get("/api/saved-subreddits").json()
+    assert [i["name"] for i in items] == ["startups"]
+
+
+def test_saved_subreddits_delete_normalizes_and_no_op(api_client):
+    """Delete normalises the URL slug too, and missing names are a no-op (200)."""
+    client, _ = api_client
+    client.post("/api/saved-subreddits", json={"name": "software"})
+    r = client.delete("/api/saved-subreddits/R%2FSoftware")  # url-encoded "R/Software"
+    assert r.status_code == 200
+    assert client.get("/api/saved-subreddits").json() == []
+    # No-op on missing.
+    r = client.delete("/api/saved-subreddits/never-existed")
+    assert r.status_code == 200
+
+
+# ---------- Last-used subreddits API ----------
+
+def test_last_subreddits_empty_when_no_scans(api_client):
+    client, _ = api_client
+    r = client.get("/api/last-subreddits")
+    assert r.status_code == 200
+    assert r.json() == {"subreddits": []}
+
+
+def test_last_subreddits_returns_most_recent_scan(api_client):
+    import db
+    client, db_path = api_client
+    db.create_scan({
+        "started_at": "2026-05-09T10:00:00+00:00",
+        "subreddits": ["software"], "keywords": ["k"],
+        "posts_per_sub": 10, "time_filter": "week",
+        "vader_threshold": 0.0, "filter_mode": "none",
+    }, db_path=db_path)
+    db.create_scan({
+        "started_at": "2026-05-10T10:00:00+00:00",
+        "subreddits": ["startups", "SaaS"], "keywords": ["k"],
+        "posts_per_sub": 10, "time_filter": "week",
+        "vader_threshold": 0.0, "filter_mode": "none",
+    }, db_path=db_path)
+    r = client.get("/api/last-subreddits")
+    assert r.json() == {"subreddits": ["startups", "SaaS"]}

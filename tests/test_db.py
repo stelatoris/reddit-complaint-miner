@@ -452,3 +452,105 @@ def test_iso_timestamp_round_trips(fresh_db, sample_embedding, embedding_to_byte
     )
     detail = db.get_pain_point_detail(pid, db_path=fresh_db)
     assert detail["first_seen"] == ts
+
+
+# ---------- Saved subreddits ----------
+
+def test_init_db_creates_saved_subreddits_table(fresh_db):
+    """The new persistent-library table exists after init."""
+    import db
+    with db.get_db(fresh_db) as conn:
+        names = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+    assert "saved_subreddits" in names
+
+
+def test_list_saved_subreddits_empty(fresh_db):
+    import db
+    assert db.list_saved_subreddits(db_path=fresh_db) == []
+
+
+def test_add_saved_subreddit_persists_and_lists(fresh_db):
+    import db
+    db.add_saved_subreddit("software", db_path=fresh_db)
+    db.add_saved_subreddit("startups", db_path=fresh_db)
+    rows = db.list_saved_subreddits(db_path=fresh_db)
+    names = [r["name"] for r in rows]
+    # Sorted alphabetically for predictable UI rendering.
+    assert names == ["software", "startups"]
+    # added_at populated.
+    assert all(r["added_at"] for r in rows)
+
+
+def test_add_saved_subreddit_normalizes_name(fresh_db):
+    """Lowercase, strip whitespace, strip leading 'r/' or '/r/'."""
+    import db
+    db.add_saved_subreddit("  R/Software  ", db_path=fresh_db)
+    db.add_saved_subreddit("/r/STARTUPS", db_path=fresh_db)
+    names = [r["name"] for r in db.list_saved_subreddits(db_path=fresh_db)]
+    assert names == ["software", "startups"]
+
+
+def test_add_saved_subreddit_is_idempotent(fresh_db):
+    """Adding the same sub twice keeps one row, doesn't raise."""
+    import db
+    db.add_saved_subreddit("software", db_path=fresh_db)
+    db.add_saved_subreddit("software", db_path=fresh_db)
+    db.add_saved_subreddit("SOFTWARE", db_path=fresh_db)  # also a dup post-normalization
+    rows = db.list_saved_subreddits(db_path=fresh_db)
+    assert [r["name"] for r in rows] == ["software"]
+
+
+def test_add_saved_subreddit_rejects_empty(fresh_db):
+    import db
+    with pytest.raises(ValueError):
+        db.add_saved_subreddit("", db_path=fresh_db)
+    with pytest.raises(ValueError):
+        db.add_saved_subreddit("   ", db_path=fresh_db)
+    with pytest.raises(ValueError):
+        db.add_saved_subreddit("r/", db_path=fresh_db)  # nothing after the prefix
+
+
+def test_remove_saved_subreddit_removes_existing(fresh_db):
+    import db
+    db.add_saved_subreddit("software", db_path=fresh_db)
+    db.add_saved_subreddit("startups", db_path=fresh_db)
+    db.remove_saved_subreddit("software", db_path=fresh_db)
+    names = [r["name"] for r in db.list_saved_subreddits(db_path=fresh_db)]
+    assert names == ["startups"]
+
+
+def test_remove_saved_subreddit_normalizes_and_no_op_on_missing(fresh_db):
+    """Remove is normalised the same way add is, and silently no-ops on misses."""
+    import db
+    db.add_saved_subreddit("software", db_path=fresh_db)
+    db.remove_saved_subreddit("R/SOFTWARE", db_path=fresh_db)  # normalised
+    assert db.list_saved_subreddits(db_path=fresh_db) == []
+    # Removing again must not raise.
+    db.remove_saved_subreddit("software", db_path=fresh_db)
+
+
+# ---------- Last-used subreddits (derived from scans) ----------
+
+def test_get_last_subreddits_empty_when_no_scans(fresh_db):
+    import db
+    assert db.get_last_subreddits(db_path=fresh_db) == []
+
+
+def test_get_last_subreddits_returns_most_recent_scan(fresh_db):
+    """Reads the JSON-encoded subreddits column from the most recent scan row."""
+    import db
+    db.create_scan({
+        "started_at": "2026-05-09T10:00:00+00:00",
+        "subreddits": ["software"], "keywords": ["broken"],
+        "posts_per_sub": 50, "time_filter": "week",
+        "vader_threshold": -0.3, "filter_mode": "or",
+    }, db_path=fresh_db)
+    db.create_scan({
+        "started_at": "2026-05-10T10:00:00+00:00",
+        "subreddits": ["startups", "SaaS"], "keywords": ["broken"],
+        "posts_per_sub": 50, "time_filter": "week",
+        "vader_threshold": -0.3, "filter_mode": "or",
+    }, db_path=fresh_db)
+    assert db.get_last_subreddits(db_path=fresh_db) == ["startups", "SaaS"]

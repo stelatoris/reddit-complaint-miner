@@ -89,6 +89,92 @@
       grid-column: 1 / -1;
     }
 
+    /* --- Saved subreddits dropdown --- */
+    .subs-row {
+      display: flex;
+      gap: 0.5rem;
+      align-items: stretch;
+      position: relative;  /* anchor for the dropdown */
+    }
+    .subs-row input { flex: 1; }
+    .btn-save-sub, .btn-saved-toggle {
+      background: var(--surface2);
+      color: var(--text-dim);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+      padding: 0.5rem 0.9rem;
+    }
+    .btn-save-sub:hover, .btn-saved-toggle:hover { color: var(--text); border-color: var(--accent); }
+    .btn-saved-toggle.open { color: var(--text); border-color: var(--accent); }
+
+    .saved-dropdown {
+      position: absolute;
+      top: calc(100% + 4px);
+      right: 0;
+      min-width: 220px;
+      max-width: 340px;
+      max-height: 320px;
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+      padding: 0.35rem;
+      z-index: 50;
+      display: none;
+    }
+    .saved-dropdown.open { display: block; }
+    .saved-item {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.4rem 0.55rem;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 0.88rem;
+      color: var(--text);
+      user-select: none;
+    }
+    .saved-item:hover { background: var(--surface2); }
+    .saved-item .check {
+      width: 1rem;
+      height: 1rem;
+      flex: 0 0 1rem;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.75rem;
+      color: transparent;
+      background: var(--surface2);
+    }
+    .saved-item.active .check {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .saved-item .name { flex: 1; }
+    .saved-item .x {
+      width: 1.3rem;
+      height: 1.3rem;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      color: var(--text-dim);
+      opacity: 0.55;
+      font-size: 0.95rem;
+      line-height: 1;
+    }
+    .saved-item .x:hover { opacity: 1; background: var(--red); color: #fff; }
+    .saved-empty {
+      padding: 0.6rem 0.55rem;
+      font-size: 0.82rem;
+      color: var(--text-dim);
+      font-style: italic;
+    }
+
     label {
       display: block;
       font-size: 0.8rem;
@@ -426,7 +512,14 @@
       <div class="config-grid">
         <div class="full-width">
           <label>Subreddits (comma-separated)</label>
-          <input type="text" id="subreddits" value="{{ defaults.subreddits | join(', ') }}" placeholder="startups, SaaS, webdev">
+          <div class="subs-row">
+            <input type="text" id="subreddits" value="{{ defaults.subreddits | join(', ') }}" placeholder="startups, SaaS, webdev">
+            <button type="button" class="btn-saved-toggle" id="savedToggleBtn" onclick="toggleSavedDropdown(event)" title="Pick from your saved subreddits">Saved <span id="savedCount" style="opacity:0.6;"></span> ▾</button>
+            <button type="button" class="btn-save-sub" id="saveSubsBtn" onclick="saveCurrentSubs()" title="Save the subs in the field to your library">+ Save</button>
+            <div class="saved-dropdown" id="savedDropdown" role="listbox">
+              <div class="saved-empty" id="savedEmpty">No saved subs yet — type some above and click + Save.</div>
+            </div>
+          </div>
         </div>
         <div class="full-width">
           <label>Keywords (comma-separated)</label>
@@ -817,6 +910,156 @@
         $('resultsPanel').scrollIntoView({ behavior: 'smooth' });
       }
     }
+
+    // ---------- Saved subreddits library ----------
+
+    let savedSubs = [];  // [{name, added_at}, ...]
+
+    function normSub(s) {
+      let n = String(s ?? '').trim().toLowerCase();
+      if (n.startsWith('/r/')) n = n.slice(3);
+      else if (n.startsWith('r/')) n = n.slice(2);
+      return n.replace(/\/+$/, '').trim();
+    }
+
+    function getFieldSubs() {
+      return $('subreddits').value.split(',').map(normSub).filter(Boolean);
+    }
+
+    function setFieldSubs(list) {
+      $('subreddits').value = list.join(', ');
+      renderSavedSubs();  // refresh active state in dropdown
+    }
+
+    function renderSavedSubs() {
+      const dd = $('savedDropdown');
+      const empty = $('savedEmpty');
+      // Wipe existing rows but keep the empty placeholder element.
+      dd.querySelectorAll('.saved-item').forEach(el => el.remove());
+      $('savedCount').textContent = savedSubs.length ? `(${savedSubs.length})` : '';
+      if (savedSubs.length === 0) {
+        empty.style.display = '';
+        return;
+      }
+      empty.style.display = 'none';
+      const active = new Set(getFieldSubs());
+      for (const sub of savedSubs) {
+        const row = document.createElement('div');
+        const isActive = active.has(sub.name);
+        row.className = 'saved-item' + (isActive ? ' active' : '');
+        row.title = isActive ? 'Click to remove from this scan' : 'Click to add to this scan';
+        row.onclick = (e) => {
+          if (e.target.classList.contains('x')) return;
+          toggleSubInField(sub.name);
+          // Stay open per the UX spec — do NOT close the dropdown.
+        };
+        const check = document.createElement('span');
+        check.className = 'check';
+        check.textContent = '✓';
+        const name = document.createElement('span');
+        name.className = 'name';
+        name.textContent = sub.name;
+        const x = document.createElement('span');
+        x.className = 'x';
+        x.textContent = '×';
+        x.title = 'Remove from saved library';
+        x.onclick = (e) => { e.stopPropagation(); removeSavedSub(sub.name); };
+        row.append(check, name, x);
+        dd.appendChild(row);
+      }
+    }
+
+    function openSavedDropdown() {
+      $('savedDropdown').classList.add('open');
+      $('savedToggleBtn').classList.add('open');
+    }
+    function closeSavedDropdown() {
+      $('savedDropdown').classList.remove('open');
+      $('savedToggleBtn').classList.remove('open');
+    }
+    function toggleSavedDropdown(e) {
+      if (e) e.stopPropagation();  // prevent the outside-click handler from immediately closing
+      const isOpen = $('savedDropdown').classList.contains('open');
+      if (isOpen) closeSavedDropdown(); else openSavedDropdown();
+    }
+    // Outside-click closes. Clicks inside the dropdown bubble up to here too,
+    // but we ignore them by checking the target.
+    document.addEventListener('click', (e) => {
+      const dd = $('savedDropdown');
+      if (!dd.classList.contains('open')) return;
+      if (dd.contains(e.target)) return;
+      if ($('savedToggleBtn').contains(e.target)) return;
+      closeSavedDropdown();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeSavedDropdown();
+    });
+
+    function toggleSubInField(name) {
+      const current = getFieldSubs();
+      const idx = current.indexOf(name);
+      if (idx >= 0) current.splice(idx, 1);
+      else current.push(name);
+      setFieldSubs(current);
+    }
+
+    async function loadSavedSubs() {
+      try {
+        const res = await fetch('/api/saved-subreddits');
+        savedSubs = await res.json();
+      } catch (e) {
+        savedSubs = [];
+      }
+      renderSavedSubs();
+    }
+
+    async function saveCurrentSubs() {
+      const names = getFieldSubs();
+      if (names.length === 0) return;
+      const btn = $('saveSubsBtn');
+      const original = btn.textContent;
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/saved-subreddits', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ names })
+        });
+        if (!res.ok) throw new Error('save failed');
+        await loadSavedSubs();
+        btn.textContent = '✓ saved';
+        setTimeout(() => { btn.textContent = original; btn.disabled = false; }, 900);
+      } catch (e) {
+        btn.textContent = 'error';
+        setTimeout(() => { btn.textContent = original; btn.disabled = false; }, 1200);
+      }
+    }
+
+    async function removeSavedSub(name) {
+      try {
+        await fetch('/api/saved-subreddits/' + encodeURIComponent(name), { method: 'DELETE' });
+        await loadSavedSubs();
+      } catch (e) { /* swallow — UI just won't refresh */ }
+    }
+
+    async function loadLastSubs() {
+      try {
+        const res = await fetch('/api/last-subreddits');
+        const data = await res.json();
+        if (Array.isArray(data.subreddits) && data.subreddits.length > 0) {
+          $('subreddits').value = data.subreddits.join(', ');
+        }
+      } catch (e) { /* keep server-rendered defaults */ }
+    }
+
+    // Re-render chip active state whenever the user edits the field.
+    $('subreddits').addEventListener('input', renderSavedSubs);
+
+    // Initial load: pre-fill last-used (if any), then fetch saved library.
+    (async () => {
+      await loadLastSubs();
+      await loadSavedSubs();
+    })();
   </script>
 </body>
 </html>

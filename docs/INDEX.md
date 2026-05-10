@@ -15,6 +15,7 @@ _Architectural and technical choices with reasoning._
 ## Quirks
 _Non-obvious behavior of libraries, APIs, and tools._
 
+- [Reddit search — multi-word keywords are tokenized unless quoted](quirks/reddit-search-multiword-keywords.md) — Reddit's `/r/{sub}/search.json` parses `wish there was OR waste of time` as `wish OR there OR was OR waste OR of OR time` — multi-word phrases lose their semantic intent and the result set drowns in stop-word matches. Wrap any phrase containing whitespace in double quotes.
 - [`all-MiniLM-L6-v2` loses paraphrases when surface lexicon diverges](quirks/all-minilm-paraphrase-limits.md) — The 22M-param all-MiniLM-L6-v2 model scores semantically-identical paraphrases as low as 0.41 cosine when the wording uses different vocabulary; it's not a code bug, it's the model's actual ceiling.
 - [Reddit .json endpoints — Cloudflare bot detection](quirks/reddit-cloudflare-bot-detection.md) — Reddit's Cloudflare layer blocks bot User-Agents and flags reused HTTP connections across different subreddits; use a browser UA and a fresh httpx client per subreddit.
 
@@ -24,4 +25,4 @@ _Verified workflows and how-to procedures._
 - [TDD loop for v2 modules](recipes/tdd-loop-for-v2-modules.md) — Hasan wants every new v2 module built test-first; the project pattern is plan tests → write tests → RED → implement → GREEN → smoke-test → update MISSION → commit → regen INDEX.
 
 ---
-**8 entries** · regenerate with `python3 ~/Documents/claude-workspace/scripts/regen-project-index.py .`
+**9 entries** · regenerate with `python3 ~/Documents/claude-workspace/scripts/regen-project-index.py .`
