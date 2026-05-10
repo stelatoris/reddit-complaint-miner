@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS scans (
     pain_points_found INTEGER DEFAULT 0,
     new_pain_points INTEGER DEFAULT 0,
     matched_sightings INTEGER DEFAULT 0,
+    posts_skipped_already_mined INTEGER DEFAULT 0,
+    llm_posts_in INTEGER DEFAULT 0,
+    llm_posts_with_pain INTEGER DEFAULT 0,
+    review_sightings INTEGER DEFAULT 0,
     status TEXT DEFAULT 'running'
 );
 
@@ -99,14 +103,41 @@ _SORT_EXPRS = {
     "severity": "severity",
     "first_seen": "pp.first_seen",
     "last_seen": "last_seen",
+    "solutions_count": "solutions_count",
+    "workarounds_count": "workarounds_count",
+    "wtp_count": "wtp_count",
 }
+
+# SQL for the three "signal" aggregates over sightings. NULL or empty/whitespace
+# strings count as "no signal" — the LLM emits "" when it found nothing.
+_SIGNAL_AGGS = """
+    SUM(CASE WHEN s.existing_solutions IS NOT NULL AND TRIM(s.existing_solutions) != '' THEN 1 ELSE 0 END) AS solutions_count,
+    SUM(CASE WHEN s.workaround        IS NOT NULL AND TRIM(s.workaround)        != '' THEN 1 ELSE 0 END) AS workarounds_count,
+    SUM(CASE WHEN s.wtp_signal        IS NOT NULL AND TRIM(s.wtp_signal)        != '' THEN 1 ELSE 0 END) AS wtp_count
+"""
 
 
 def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
-    """Create tables and indexes if they don't exist. Creates parent dir if needed."""
+    """Create tables and indexes if they don't exist. Creates parent dir if needed.
+
+    Also runs additive migrations — `CREATE TABLE IF NOT EXISTS` can't add columns
+    to a pre-existing table, so for each `scans` column we want we check
+    `PRAGMA table_info` and `ALTER TABLE ADD COLUMN` if missing.
+    """
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     with get_db(db_path) as conn:
         conn.executescript(_SCHEMA)
+        # Additive migrations for scans funnel columns. Idempotent.
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(scans)")}
+        migrations = [
+            ("posts_skipped_already_mined", "INTEGER DEFAULT 0"),
+            ("llm_posts_in", "INTEGER DEFAULT 0"),
+            ("llm_posts_with_pain", "INTEGER DEFAULT 0"),
+            ("review_sightings", "INTEGER DEFAULT 0"),
+        ]
+        for col, decl in migrations:
+            if col not in existing:
+                conn.execute(f"ALTER TABLE scans ADD COLUMN {col} {decl}")
         conn.commit()
 
 
@@ -196,17 +227,21 @@ def get_pain_points(
     offset: int = 0,
     category: str | None = None,
     min_severity: float | None = None,
+    max_solutions: int | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> list[dict]:
     """Return active pain points with computed-on-read aggregates.
 
     Each row dict has: id, canonical_text, category, first_seen, status,
     sighting_count, severity (avg or None), last_seen (max or None),
-    subreddit_spread (count of distinct subs across sightings).
+    subreddit_spread (count of distinct subs across sightings),
+    solutions_count / workarounds_count / wtp_count (count of sightings
+    where the corresponding signal field is non-null and non-empty).
 
     Filters:
       category: exact match on pain_points.category
       min_severity: HAVING AVG(sightings.severity) >= value
+      max_solutions: HAVING solutions_count <= value (open-opportunity filter)
     """
     if sort_by not in _SORT_EXPRS:
         raise ValueError(f"sort_by must be one of {list(_SORT_EXPRS)}")
@@ -222,10 +257,14 @@ def get_pain_points(
         params.append(category)
     where_sql = " AND ".join(where_clauses)
 
-    having_sql = ""
+    having_clauses: list[str] = []
     if min_severity is not None:
-        having_sql = "HAVING AVG(s.severity) >= ?"
+        having_clauses.append("AVG(s.severity) >= ?")
         params.append(min_severity)
+    if max_solutions is not None:
+        having_clauses.append("solutions_count <= ?")
+        params.append(max_solutions)
+    having_sql = ("HAVING " + " AND ".join(having_clauses)) if having_clauses else ""
 
     sql = f"""
         SELECT
@@ -237,7 +276,8 @@ def get_pain_points(
             COUNT(s.id) AS sighting_count,
             AVG(s.severity) AS severity,
             MAX(s.extracted_at) AS last_seen,
-            COUNT(DISTINCT p.subreddit) AS subreddit_spread
+            COUNT(DISTINCT p.subreddit) AS subreddit_spread,
+            {_SIGNAL_AGGS}
         FROM pain_points pp
         LEFT JOIN sightings s ON s.pain_point_id = pp.id
         LEFT JOIN posts p ON p.id = s.post_id
@@ -257,12 +297,13 @@ def get_pain_point_detail(pain_point_id: int, db_path: str = DEFAULT_DB_PATH) ->
     """Return one pain point with its sightings (each joined to its post)."""
     with get_db(db_path) as conn:
         pp_row = conn.execute(
-            """
+            f"""
             SELECT
                 pp.id, pp.canonical_text, pp.category, pp.first_seen, pp.status,
                 COUNT(s.id) AS sighting_count,
                 AVG(s.severity) AS severity,
-                MAX(s.extracted_at) AS last_seen
+                MAX(s.extracted_at) AS last_seen,
+                {_SIGNAL_AGGS}
             FROM pain_points pp
             LEFT JOIN sightings s ON s.pain_point_id = pp.id
             WHERE pp.id = ?
@@ -361,6 +402,8 @@ def create_scan(config: dict, db_path: str = DEFAULT_DB_PATH) -> int:
 _SCAN_UPDATABLE = {
     "completed_at", "posts_fetched", "posts_after_vader", "pain_points_found",
     "new_pain_points", "matched_sightings", "status",
+    "posts_skipped_already_mined", "llm_posts_in", "llm_posts_with_pain",
+    "review_sightings",
 }
 
 
@@ -456,6 +499,39 @@ def remove_saved_subreddit(name: str, db_path: str = DEFAULT_DB_PATH) -> None:
         conn.commit()
 
 
+def get_scan(scan_id: int, db_path: str = DEFAULT_DB_PATH) -> dict:
+    """Return a single scan row by id. Raises KeyError if missing.
+
+    Subreddits and keywords are JSON-decoded back to Python lists so callers
+    can use them directly. Funnel columns surface as native ints.
+    """
+    with get_db(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT id, started_at, completed_at, subreddits, keywords,
+                   posts_per_sub, time_filter, vader_threshold, filter_mode,
+                   posts_fetched, posts_after_vader, pain_points_found,
+                   new_pain_points, matched_sightings, status,
+                   posts_skipped_already_mined, llm_posts_in,
+                   llm_posts_with_pain, review_sightings
+            FROM scans WHERE id = ?
+            """,
+            (scan_id,),
+        ).fetchone()
+    if row is None:
+        raise KeyError(f"scan {scan_id} not found")
+    d = dict(row)
+    try:
+        d["subreddits"] = json.loads(d["subreddits"])
+    except (json.JSONDecodeError, TypeError):
+        pass
+    try:
+        d["keywords"] = json.loads(d["keywords"])
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return d
+
+
 def get_scans(limit: int = 20, db_path: str = DEFAULT_DB_PATH) -> list[dict]:
     """Return recent scans, newest first by started_at."""
     with get_db(db_path) as conn:
@@ -464,7 +540,9 @@ def get_scans(limit: int = 20, db_path: str = DEFAULT_DB_PATH) -> list[dict]:
             SELECT id, started_at, completed_at, subreddits, keywords,
                    posts_per_sub, time_filter, vader_threshold, filter_mode,
                    posts_fetched, posts_after_vader, pain_points_found,
-                   new_pain_points, matched_sightings, status
+                   new_pain_points, matched_sightings, status,
+                   posts_skipped_already_mined, llm_posts_in,
+                   llm_posts_with_pain, review_sightings
             FROM scans
             ORDER BY started_at DESC, id DESC
             LIMIT ?

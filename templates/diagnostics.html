@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Diagnostics — Reddit Complaint Miner</title>
+  <style>
+    :root {
+      --bg: #0f0f0f;
+      --surface: #1a1a1a;
+      --surface2: #242424;
+      --border: #333;
+      --text: #e0e0e0;
+      --text-dim: #888;
+      --accent: #ff6b35;
+      --accent-dim: #ff6b3533;
+      --green: #4caf50;
+      --red: #ef5350;
+      --blue: #42a5f5;
+      --warn: #ffb74d;
+      --radius: 8px;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .container { max-width: 1100px; margin: 0 auto; padding: 2rem 1.5rem; }
+
+    header {
+      display: flex;
+      align-items: baseline;
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1rem;
+    }
+    header h1 { font-size: 1.4rem; font-weight: 600; color: var(--accent); }
+    nav { display: flex; gap: 1rem; margin-left: auto; }
+    nav a {
+      color: var(--text-dim);
+      text-decoration: none;
+      padding: 0.3rem 0;
+      font-size: 0.9rem;
+      border-bottom: 2px solid transparent;
+    }
+    nav a:hover { color: var(--text); }
+    nav a.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.25rem 1.5rem;
+      margin-bottom: 1.25rem;
+    }
+    .panel h2 {
+      font-size: 0.95rem;
+      font-weight: 600;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 0.75rem;
+    }
+    .panel .meta {
+      font-size: 0.8rem;
+      color: var(--text-dim);
+      margin-bottom: 1rem;
+    }
+    .panel .meta strong { color: var(--text); font-weight: 500; }
+
+    /* Funnel viz — vertical bars, each labelled. Width is proportional to the largest stage. */
+    .funnel { display: flex; flex-direction: column; gap: 0.4rem; }
+    .stage {
+      display: grid;
+      grid-template-columns: 220px 1fr 80px 80px;
+      align-items: center;
+      gap: 0.8rem;
+      font-size: 0.85rem;
+    }
+    .stage-label { color: var(--text-dim); text-align: right; }
+    .stage-bar {
+      position: relative;
+      height: 1.4rem;
+      background: var(--surface2);
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .stage-bar .fill {
+      position: absolute;
+      top: 0; left: 0; bottom: 0;
+      background: var(--accent);
+      transition: width 0.3s ease;
+    }
+    .stage-bar.dropped .fill { background: var(--red); opacity: 0.55; }
+    .stage-bar.skipped .fill { background: var(--warn); opacity: 0.65; }
+    .stage-bar.kept .fill { background: var(--green); opacity: 0.7; }
+    .stage-count { font-variant-numeric: tabular-nums; text-align: right; color: var(--text); font-weight: 500; }
+    .stage-pct { font-variant-numeric: tabular-nums; text-align: right; color: var(--text-dim); font-size: 0.75rem; }
+
+    /* Recent scans table */
+    .scans-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    .scans-table th {
+      text-align: left;
+      color: var(--text-dim);
+      font-weight: 500;
+      text-transform: uppercase;
+      font-size: 0.7rem;
+      letter-spacing: 0.05em;
+      padding: 0.5rem 0.6rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .scans-table td {
+      padding: 0.55rem 0.6rem;
+      border-bottom: 1px solid var(--border);
+      font-variant-numeric: tabular-nums;
+    }
+    .scans-table tr:last-child td { border-bottom: 0; }
+    .scans-table tr:hover td { background: var(--surface2); cursor: pointer; }
+    .scans-table .num { text-align: right; }
+    .scans-table .subs { color: var(--text-dim); font-size: 0.78rem; }
+    .scans-table .status-completed { color: var(--green); }
+    .scans-table .status-running { color: var(--accent); }
+    .scans-table .status-failed { color: var(--red); }
+
+    .empty { color: var(--text-dim); font-style: italic; padding: 1rem 0; }
+
+    /* Drop-rate callouts */
+    .alerts { display: flex; flex-direction: column; gap: 0.45rem; margin-bottom: 1.25rem; }
+    .alert {
+      padding: 0.6rem 0.85rem;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      border-left: 3px solid var(--warn);
+      background: rgba(255,183,77,0.06);
+      color: var(--text);
+    }
+    .alert.ok { border-left-color: var(--green); background: rgba(76,175,80,0.06); }
+    .alert.bad { border-left-color: var(--red); background: rgba(239,83,80,0.06); }
+    .alert .why { color: var(--text-dim); font-size: 0.78rem; margin-top: 0.15rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Reddit Complaint Miner</h1>
+      <nav>
+        <a href="/" class="{% if page == 'scan' %}active{% endif %}">Scan</a>
+        <a href="/pain-points" class="{% if page == 'pain-points' %}active{% endif %}">Pain Points</a>
+        <a href="/diagnostics" class="{% if page == 'diagnostics' %}active{% endif %}">Diagnostics</a>
+      </nav>
+    </header>
+
+    <div class="panel">
+      <h2>Latest scan funnel</h2>
+      <div class="meta" id="latestMeta">Loading…</div>
+      <div class="alerts" id="alerts"></div>
+      <div class="funnel" id="funnel"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Recent scans</h2>
+      <table class="scans-table">
+        <thead>
+          <tr>
+            <th>Started</th>
+            <th>Subs</th>
+            <th class="num">Fetched</th>
+            <th class="num">Skipped</th>
+            <th class="num">VADER</th>
+            <th class="num">→ LLM</th>
+            <th class="num">w/ Pain</th>
+            <th class="num">Pains</th>
+            <th class="num">New</th>
+            <th class="num">Matched</th>
+            <th class="num">Review</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="scansBody">
+          <tr><td colspan="12" class="empty">Loading…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const fmt = n => (n == null ? '—' : Number(n).toLocaleString());
+    const pct = (n, d) => (d > 0 ? `${Math.round((n / d) * 100)}%` : '—');
+
+    function isoToLocal(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    }
+
+    function renderStage(label, count, total, kind) {
+      const widthPct = total > 0 ? Math.max(2, Math.round((count / total) * 100)) : 0;
+      return `
+        <div class="stage">
+          <div class="stage-label">${label}</div>
+          <div class="stage-bar ${kind}"><div class="fill" style="width:${widthPct}%"></div></div>
+          <div class="stage-count">${fmt(count)}</div>
+          <div class="stage-pct">${total > 0 ? pct(count, total) : ''}</div>
+        </div>`;
+    }
+
+    function renderFunnel(scan) {
+      const fetched = scan.posts_fetched || 0;
+      const skipped = scan.posts_skipped_already_mined || 0;
+      const intoVader = Math.max(fetched - skipped, 0);
+      const afterVader = scan.posts_after_vader || 0;
+      const droppedByVader = Math.max(intoVader - afterVader, 0);
+      const llmIn = scan.llm_posts_in || 0;
+      const llmWithPain = scan.llm_posts_with_pain || 0;
+      const llmZero = Math.max(llmIn - llmWithPain, 0);
+      const pains = scan.pain_points_found || 0;
+      const newPP = scan.new_pain_points || 0;
+      const matched = scan.matched_sightings || 0;
+      const review = scan.review_sightings || 0;
+
+      const meta = `<strong>Scan #${scan.id}</strong> · ${isoToLocal(scan.started_at)} · ` +
+        `r/${(scan.subreddits || []).join(', r/')} · ${scan.filter_mode} ≥ ${scan.vader_threshold} · ${scan.time_filter}`;
+      $('latestMeta').innerHTML = meta;
+
+      const html = [
+        renderStage('Fetched from Reddit', fetched, fetched, 'kept'),
+        renderStage('Skipped (already mined)', skipped, fetched, 'skipped'),
+        renderStage('Into VADER', intoVader, fetched, 'kept'),
+        renderStage('Dropped by VADER', droppedByVader, fetched, 'dropped'),
+        renderStage('Sent to LLM', llmIn, fetched, 'kept'),
+        renderStage('LLM returned 0 pains', llmZero, fetched, 'dropped'),
+        renderStage('LLM returned ≥1 pain', llmWithPain, fetched, 'kept'),
+        renderStage('Total pain points extracted', pains, fetched, 'kept'),
+        renderStage('… new pain points', newPP, pains, 'kept'),
+        renderStage('… matched to existing', matched, pains, 'kept'),
+        renderStage('… review zone (0.55–0.70)', review, pains, 'skipped'),
+      ].join('');
+      $('funnel').innerHTML = html;
+
+      renderAlerts({ fetched, intoVader, droppedByVader, llmIn, llmZero, pains, newPP, matched, review });
+    }
+
+    function renderAlerts(s) {
+      const out = [];
+      if (s.fetched === 0) {
+        out.push({ kind: 'bad', msg: 'Reddit returned 0 posts.', why: 'Cloudflare blip, narrow time range, or a too-restrictive query. Check the scan log.' });
+      }
+      if (s.intoVader > 0) {
+        const dropPct = s.droppedByVader / s.intoVader;
+        if (dropPct > 0.85) {
+          out.push({ kind: 'bad', msg: `VADER dropped ${Math.round(dropPct * 100)}% of fetched posts.`, why: 'Threshold may be too strict for this subreddit. Try mode=neg or relax the threshold.' });
+        } else if (dropPct < 0.15 && s.intoVader > 5) {
+          out.push({ kind: 'ok', msg: `VADER kept ${Math.round((1 - dropPct) * 100)}% — most posts looked negative.`, why: 'If LLM extraction yields little, the filter may be too lenient.' });
+        }
+      }
+      if (s.llmIn > 0) {
+        const zeroPct = s.llmZero / s.llmIn;
+        if (zeroPct > 0.6) {
+          out.push({ kind: 'bad', msg: `LLM returned 0 pains on ${Math.round(zeroPct * 100)}% of posts.`, why: 'VADER may be passing through non-complaint negative posts (rants, vents, news). Consider tightening the filter or refining the extraction prompt.' });
+        }
+      }
+      if (s.pains > 0 && s.newPP === 0) {
+        out.push({ kind: 'ok', msg: 'Every pain point matched an existing one.', why: 'The library is saturated for this query. Try new subs or a wider time range.' });
+      }
+      if (s.review > 0) {
+        out.push({ kind: 'kind', msg: `${s.review} sighting(s) landed in the review zone (0.55–0.70 cosine).`, why: 'Borderline matches — currently created as new pain points; revisit dedup thresholds if the rate is high.' });
+      }
+      $('alerts').innerHTML = out.map(a =>
+        `<div class="alert ${a.kind === 'ok' ? 'ok' : a.kind === 'bad' ? 'bad' : ''}">${a.msg}<div class="why">${a.why}</div></div>`
+      ).join('');
+    }
+
+    function renderScansTable(scans) {
+      const body = $('scansBody');
+      if (!scans.length) {
+        body.innerHTML = '<tr><td colspan="12" class="empty">No scans yet — run one from the Scan tab.</td></tr>';
+        return;
+      }
+      body.innerHTML = scans.map(s => `
+        <tr onclick="loadScan(${s.id})">
+          <td>${isoToLocal(s.started_at)}</td>
+          <td class="subs">r/${(s.subreddits || []).slice(0, 3).join(', r/')}${(s.subreddits || []).length > 3 ? '…' : ''}</td>
+          <td class="num">${fmt(s.posts_fetched)}</td>
+          <td class="num">${fmt(s.posts_skipped_already_mined)}</td>
+          <td class="num">${fmt(s.posts_after_vader)}</td>
+          <td class="num">${fmt(s.llm_posts_in)}</td>
+          <td class="num">${fmt(s.llm_posts_with_pain)}</td>
+          <td class="num">${fmt(s.pain_points_found)}</td>
+          <td class="num">${fmt(s.new_pain_points)}</td>
+          <td class="num">${fmt(s.matched_sightings)}</td>
+          <td class="num">${fmt(s.review_sightings)}</td>
+          <td class="status-${s.status}">${s.status || '—'}</td>
+        </tr>
+      `).join('');
+    }
+
+    async function loadScan(id) {
+      const r = await fetch(`/api/scans/${id}`);
+      if (!r.ok) return;
+      renderFunnel(await r.json());
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    (async () => {
+      const r = await fetch('/api/scans?limit=20');
+      const scans = await r.json();
+      renderScansTable(scans);
+      if (scans.length === 0) {
+        $('latestMeta').textContent = 'No scans yet — run one from the Scan tab.';
+        $('funnel').innerHTML = '';
+        return;
+      }
+      // Latest scan funnel.
+      const latest = await (await fetch(`/api/scans/${scans[0].id}`)).json();
+      renderFunnel(latest);
+    })();
+  </script>
+</body>
+</html>

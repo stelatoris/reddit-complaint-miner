@@ -324,6 +324,57 @@ def test_pain_points_html_page_returns_200(api_client):
     assert "Pain Points" in r.text or "pain-points" in r.text
 
 
+# ---------- Diagnostics / funnel ----------
+
+def test_get_scan_endpoint_returns_funnel(api_client):
+    """GET /api/scans/{id} returns the row with all funnel fields."""
+    import db
+    client, db_path = api_client
+    sid = db.create_scan({
+        "started_at": "2026-05-10T10:00:00+00:00",
+        "subreddits": ["iot"], "keywords": ["broken"],
+        "posts_per_sub": 50, "time_filter": "week",
+        "vader_threshold": -0.3, "filter_mode": "neg",
+    }, db_path=db_path)
+    db.update_scan(sid, {
+        "posts_fetched": 100,
+        "posts_skipped_already_mined": 10,
+        "posts_after_vader": 60,
+        "llm_posts_in": 60,
+        "llm_posts_with_pain": 35,
+        "pain_points_found": 50,
+        "new_pain_points": 30,
+        "matched_sightings": 15,
+        "review_sightings": 5,
+        "status": "completed",
+    }, db_path=db_path)
+    r = client.get(f"/api/scans/{sid}")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["id"] == sid
+    assert body["posts_fetched"] == 100
+    assert body["posts_skipped_already_mined"] == 10
+    assert body["llm_posts_in"] == 60
+    assert body["llm_posts_with_pain"] == 35
+    assert body["new_pain_points"] == 30
+    assert body["review_sightings"] == 5
+    assert body["subreddits"] == ["iot"]
+
+
+def test_get_scan_endpoint_404_on_missing(api_client):
+    client, _ = api_client
+    r = client.get("/api/scans/99999")
+    assert r.status_code == 404
+
+
+def test_diagnostics_html_renders(api_client):
+    client, _ = api_client
+    r = client.get("/diagnostics")
+    assert r.status_code == 200
+    # Page identifies itself either via title text or template id.
+    assert "Diagnostics" in r.text or "diagnostics" in r.text
+
+
 # ---------- Saved subreddits API ----------
 
 def test_saved_subreddits_empty(api_client):

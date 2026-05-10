@@ -157,6 +157,27 @@
       letter-spacing: 0.04em;
       border-radius: 3px;
     }
+    /* Signal badges — surface "is this already solved?" cues without opening the modal. */
+    .signal-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.1rem 0.45rem;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      font-size: 0.72rem;
+      color: var(--text-dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .signal-badge strong { color: var(--text); font-weight: 600; }
+    .signal-badge.solutions { border-color: rgba(239,83,80,0.4); }
+    .signal-badge.solutions strong { color: var(--red); }
+    .signal-badge.workarounds { border-color: rgba(255,183,77,0.4); }
+    .signal-badge.workarounds strong { color: var(--warn); }
+    .signal-badge.wtp { border-color: rgba(76,175,80,0.4); }
+    .signal-badge.wtp strong { color: var(--green); }
+    .signal-badge.zero { opacity: 0.45; }
 
     .empty, .loading {
       text-align: center;
@@ -226,6 +247,7 @@
       <nav>
         <a href="/" class="{% if page == 'scan' %}active{% endif %}">Scan</a>
         <a href="/pain-points" class="{% if page == 'pain-points' %}active{% endif %}">Pain Points</a>
+        <a href="/diagnostics" class="{% if page == 'diagnostics' %}active{% endif %}">Diagnostics</a>
       </nav>
     </header>
 
@@ -268,8 +290,18 @@
       <select id="sortBy">
         <option value="sighting_count">Most sightings</option>
         <option value="severity">Highest severity</option>
+        <option value="solutions_count">Open opportunities (fewest existing solutions)</option>
         <option value="last_seen">Most recent</option>
         <option value="first_seen">Oldest</option>
+      </select>
+
+      <label>Max solutions</label>
+      <select id="filterMaxSols" title="Hide pains where many existing solutions are mentioned">
+        <option value="">Any</option>
+        <option value="0">0 (open)</option>
+        <option value="1">≤ 1</option>
+        <option value="2">≤ 2</option>
+        <option value="3">≤ 3</option>
       </select>
 
       <button onclick="reload()">Reload</button>
@@ -304,6 +336,8 @@
       if (cat) params.set('category', cat);
       const ms = $('filterMinSev').value;
       if (ms) params.set('min_severity', ms);
+      const maxSols = $('filterMaxSols').value;
+      if (maxSols !== '') params.set('max_solutions', maxSols);
 
       try {
         const res = await fetch('/api/pain-points?' + params.toString());
@@ -346,6 +380,9 @@
         const lastSeen = p.last_seen ? p.last_seen.slice(0, 10) : '—';
         const firstSeen = p.first_seen ? p.first_seen.slice(0, 10) : '—';
         const barPct = Math.round(((p.sighting_count || 0) / maxCount) * 100);
+        const sols = p.solutions_count || 0;
+        const works = p.workarounds_count || 0;
+        const wtp = p.wtp_count || 0;
         return `
           <div class="pain-card" onclick="openDetail(${p.id})">
             <h3>${escapeHtml(p.canonical_text)}</h3>
@@ -353,6 +390,9 @@
               <span><span class="pain-bar"><div style="width:${barPct}%"></div></span><strong>${p.sighting_count}</strong> sightings</span>
               <span>Severity <strong>${sev}/5</strong></span>
               <span class="category-badge">${escapeHtml(p.category)}</span>
+              <span class="signal-badge solutions ${sols === 0 ? 'zero' : ''}" title="Sightings that mentioned an existing tool/solution">📦 <strong>${sols}</strong> solutions</span>
+              <span class="signal-badge workarounds ${works === 0 ? 'zero' : ''}" title="Sightings where the user described a workaround">🛠️ <strong>${works}</strong> workarounds</span>
+              <span class="signal-badge wtp ${wtp === 0 ? 'zero' : ''}" title="Sightings with willingness-to-pay signal">💰 <strong>${wtp}</strong> WTP</span>
               <span>Subs: <strong>${p.subreddit_spread ?? 0}</strong></span>
               <span>First: ${firstSeen}</span>
               <span>Last: ${lastSeen}</span>
@@ -409,7 +449,7 @@
     function closeModal() { $('modal').classList.remove('open'); }
     document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
-    ['filterCategory', 'filterMinSev', 'sortBy'].forEach(id => $(id).addEventListener('change', reload));
+    ['filterCategory', 'filterMinSev', 'filterMaxSols', 'sortBy'].forEach(id => $(id).addEventListener('change', reload));
     reload();
   </script>
 </body>

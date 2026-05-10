@@ -538,6 +538,181 @@ def test_get_last_subreddits_empty_when_no_scans(fresh_db):
     assert db.get_last_subreddits(db_path=fresh_db) == []
 
 
+# ---------- Solution-awareness aggregates on pain_points ----------
+#
+# We extract `existing_solutions`, `workaround`, `wtp_signal` per sighting.
+# Surface them as counts on each pain_point row so the UI can show "is this
+# already solved?" badges and let the user filter to open opportunities.
+
+def _seed_pain_with_sightings(db_module, db_path, *, canonical, sightings):
+    """Helper: create a pain point and add the given sightings (list of dicts).
+    Each dict can override quote/severity/category/workaround/existing_solutions/wtp_signal."""
+    import struct
+    from datetime import datetime, timezone
+    blob = struct.pack("384f", *([0.1] * 384))
+    now = datetime.now(timezone.utc).isoformat()
+    pid = db_module.create_pain_point(
+        canonical_text=canonical, category="other",
+        embedding=blob, first_seen=now, db_path=db_path,
+    )
+    for i, s in enumerate(sightings):
+        post_id = f"{canonical[:5]}_p{i}"
+        db_module.upsert_post({
+            "id": post_id, "subreddit": "iot",
+            "title": f"t{i}", "body": "b",
+            "score": 1, "num_comments": 0,
+            "url": f"https://reddit.com/r/iot/comments/{post_id}/x/",
+            "created_utc": now, "author": "u", "vader_compound": -0.5,
+        }, db_path=db_path)
+        db_module.add_sighting(pid, post_id, {
+            "quote": "q", "pain_text": canonical,
+            "severity": s.get("severity", 3), "category": "other",
+            "affected_software": None, "product_idea": None,
+            "workaround": s.get("workaround"),
+            "existing_solutions": s.get("existing_solutions"),
+            "wtp_signal": s.get("wtp_signal"),
+        }, extracted_at=now, db_path=db_path)
+    return pid
+
+
+def test_get_pain_points_includes_signal_counts(fresh_db):
+    """Each row exposes solutions_count, workarounds_count, wtp_count.
+    Empty strings count as null — they're the LLM's way of saying 'no signal'."""
+    import db
+    pid = _seed_pain_with_sightings(db, fresh_db, canonical="thing breaks", sightings=[
+        {"existing_solutions": "FooApp, BarTool", "workaround": "restart it",       "wtp_signal": "would pay $10/mo"},
+        {"existing_solutions": "BazSuite",         "workaround": None,               "wtp_signal": None},
+        {"existing_solutions": "",                 "workaround": "use a script",     "wtp_signal": ""},
+        {"existing_solutions": None,               "workaround": None,               "wtp_signal": None},
+    ])
+    rows = db.get_pain_points(db_path=fresh_db)
+    row = next(r for r in rows if r["id"] == pid)
+    assert row["solutions_count"] == 2
+    assert row["workarounds_count"] == 2
+    assert row["wtp_count"] == 1
+
+
+def test_get_pain_points_zero_signals_when_no_sightings(fresh_db):
+    """A pain point with no sightings reports 0 for every signal count."""
+    import db
+    import struct
+    blob = struct.pack("384f", *([0.1] * 384))
+    pid = db.create_pain_point(
+        canonical_text="lonely pain", category="other",
+        embedding=blob, first_seen="2026-05-10T10:00:00+00:00",
+        db_path=fresh_db,
+    )
+    rows = db.get_pain_points(db_path=fresh_db)
+    row = next(r for r in rows if r["id"] == pid)
+    assert row["solutions_count"] == 0
+    assert row["workarounds_count"] == 0
+    assert row["wtp_count"] == 0
+
+
+def test_get_pain_points_sortable_by_solutions_count(fresh_db):
+    """Sort ascending → 'open opportunities' (fewest existing solutions) first."""
+    import db
+    pid_solved = _seed_pain_with_sightings(db, fresh_db, canonical="solved problem", sightings=[
+        {"existing_solutions": "A, B, C"}, {"existing_solutions": "D"},
+    ])
+    pid_open = _seed_pain_with_sightings(db, fresh_db, canonical="open problem", sightings=[
+        {"existing_solutions": None}, {"existing_solutions": ""},
+    ])
+    rows = db.get_pain_points(sort_by="solutions_count", order="asc", db_path=fresh_db)
+    ids = [r["id"] for r in rows]
+    assert ids.index(pid_open) < ids.index(pid_solved)
+
+
+def test_get_pain_points_filter_by_max_solutions(fresh_db):
+    """max_solutions=0 returns only pains nobody has mentioned an existing tool for."""
+    import db
+    pid_solved = _seed_pain_with_sightings(db, fresh_db, canonical="has tools", sightings=[
+        {"existing_solutions": "Foo"},
+    ])
+    pid_open = _seed_pain_with_sightings(db, fresh_db, canonical="no tools mentioned", sightings=[
+        {"existing_solutions": None},
+    ])
+    rows = db.get_pain_points(max_solutions=0, db_path=fresh_db)
+    ids = {r["id"] for r in rows}
+    assert pid_open in ids
+    assert pid_solved not in ids
+
+
+def test_get_pain_point_detail_includes_signal_counts(fresh_db):
+    """Detail endpoint exposes the same aggregates so the modal can display them."""
+    import db
+    pid = _seed_pain_with_sightings(db, fresh_db, canonical="detail pain", sightings=[
+        {"existing_solutions": "X", "workaround": "Y", "wtp_signal": "Z"},
+        {"existing_solutions": None, "workaround": "Y2", "wtp_signal": None},
+    ])
+    detail = db.get_pain_point_detail(pid, db_path=fresh_db)
+    assert detail["solutions_count"] == 1
+    assert detail["workarounds_count"] == 2
+    assert detail["wtp_count"] == 1
+
+
+# ---------- Funnel telemetry on scans ----------
+
+def test_scans_table_has_funnel_columns(fresh_db):
+    """Schema has the four new funnel columns added for diagnostics."""
+    import db
+    with db.get_db(fresh_db) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(scans)")}
+    expected = {
+        "posts_skipped_already_mined",
+        "llm_posts_in",
+        "llm_posts_with_pain",
+        "review_sightings",
+    }
+    assert expected.issubset(cols)
+
+
+def test_update_scan_accepts_funnel_keys(fresh_db):
+    """All four new funnel columns must be in the update_scan whitelist."""
+    import db
+    sid = db.create_scan({
+        "started_at": "2026-05-10T10:00:00+00:00",
+        "subreddits": ["s"], "keywords": ["k"],
+        "posts_per_sub": 10, "time_filter": "week",
+        "vader_threshold": -0.3, "filter_mode": "compound",
+    }, db_path=fresh_db)
+    db.update_scan(sid, {
+        "posts_skipped_already_mined": 5,
+        "llm_posts_in": 20,
+        "llm_posts_with_pain": 12,
+        "review_sightings": 3,
+    }, db_path=fresh_db)
+    row = db.get_scan(sid, db_path=fresh_db)
+    assert row["posts_skipped_already_mined"] == 5
+    assert row["llm_posts_in"] == 20
+    assert row["llm_posts_with_pain"] == 12
+    assert row["review_sightings"] == 3
+
+
+def test_get_scan_returns_full_row_with_parsed_lists(fresh_db):
+    """db.get_scan(id) returns the row, parsing JSON-encoded subreddits/keywords."""
+    import db
+    sid = db.create_scan({
+        "started_at": "2026-05-10T10:00:00+00:00",
+        "subreddits": ["software", "iot"], "keywords": ["broken", "fed up"],
+        "posts_per_sub": 50, "time_filter": "week",
+        "vader_threshold": -0.3, "filter_mode": "neg",
+    }, db_path=fresh_db)
+    row = db.get_scan(sid, db_path=fresh_db)
+    assert row["id"] == sid
+    assert row["subreddits"] == ["software", "iot"]
+    assert row["keywords"] == ["broken", "fed up"]
+    # Funnel cols default to 0 / None until update_scan is called.
+    assert row["posts_fetched"] == 0
+    assert row["posts_skipped_already_mined"] == 0
+
+
+def test_get_scan_raises_on_missing_id(fresh_db):
+    import db
+    with pytest.raises(KeyError):
+        db.get_scan(99999, db_path=fresh_db)
+
+
 def test_get_last_subreddits_returns_most_recent_scan(fresh_db):
     """Reads the JSON-encoded subreddits column from the most recent scan row."""
     import db

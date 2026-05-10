@@ -584,11 +584,13 @@ async def api_list_pain_points(
     offset: int = 0,
     category: str | None = None,
     min_severity: float | None = None,
+    max_solutions: int | None = None,
 ):
     try:
         rows = db.get_pain_points(
             sort_by=sort_by, order=order, limit=limit, offset=offset,
-            category=category, min_severity=min_severity, db_path=DB_PATH,
+            category=category, min_severity=min_severity,
+            max_solutions=max_solutions, db_path=DB_PATH,
         )
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
@@ -606,6 +608,24 @@ async def api_pain_point_detail(pain_point_id: int):
 @app.get("/api/scans")
 async def api_list_scans(limit: int = 20):
     return JSONResponse(db.get_scans(limit=limit, db_path=DB_PATH))
+
+
+@app.get("/api/scans/{scan_id}")
+async def api_get_scan(scan_id: int):
+    """Return one scan with all funnel fields. Used by /diagnostics."""
+    try:
+        return JSONResponse(db.get_scan(scan_id, db_path=DB_PATH))
+    except KeyError:
+        return JSONResponse({"error": "scan not found"}, status_code=404)
+
+
+@app.get("/diagnostics", response_class=HTMLResponse)
+async def diagnostics_page(request: Request):
+    """Server-rendered shell. JS fetches /api/scans + /api/scans/{id} to populate the funnel."""
+    return templates.TemplateResponse("diagnostics.html", {
+        "request": request,
+        "page": "diagnostics",
+    })
 
 
 @app.get("/api/saved-subreddits")
@@ -793,10 +813,14 @@ async def run_scan(request: Request):
                     db.update_scan(scan_id, {
                         "completed_at": datetime.now(timezone.utc).isoformat(),
                         "posts_fetched": total_fetched,
+                        "posts_skipped_already_mined": len(skipped_already_mined),
                         "posts_after_vader": after_sentiment,
+                        "llm_posts_in": after_sentiment if not dry_run else 0,
+                        "llm_posts_with_pain": len(results) if not dry_run else 0,
                         "pain_points_found": sum(len(p.get("pain_points", [])) for p in results),
                         "new_pain_points": new_pp_count,
-                        "matched_sightings": matched_count + review_count,
+                        "matched_sightings": matched_count,
+                        "review_sightings": review_count,
                         "status": "completed",
                     })
                 except Exception as e:
