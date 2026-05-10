@@ -619,6 +619,37 @@ async def api_get_scan(scan_id: int):
         return JSONResponse({"error": "scan not found"}, status_code=404)
 
 
+_DEDUP_ACTIONS = {"new", "matched", "review"}
+
+
+@app.get("/api/scans/{scan_id}/stage/{stage}")
+async def api_scan_stage_posts(scan_id: int, stage: str):
+    """Posts at a given funnel stage of a scan. Backs the diagnostics modal."""
+    if stage not in db.SCAN_STAGES:
+        return JSONResponse(
+            {"error": f"unknown stage; expected one of {sorted(db.SCAN_STAGES)}"},
+            status_code=400,
+        )
+    return JSONResponse(db.get_scan_posts(scan_id, stage, db_path=DB_PATH))
+
+
+@app.get("/api/scans/{scan_id}/pains")
+async def api_scan_pains_all(scan_id: int):
+    """All sightings produced during a scan (any dedup_action)."""
+    return JSONResponse(db.get_scan_pain_sightings(scan_id, db_path=DB_PATH))
+
+
+@app.get("/api/scans/{scan_id}/pains/{action}")
+async def api_scan_pains_by_action(scan_id: int, action: str):
+    """Sightings filtered to one dedup bucket: new | matched | review."""
+    if action not in _DEDUP_ACTIONS:
+        return JSONResponse(
+            {"error": f"unknown action; expected one of {sorted(_DEDUP_ACTIONS)}"},
+            status_code=400,
+        )
+    return JSONResponse(db.get_scan_pain_sightings(scan_id, dedup_action=action, db_path=DB_PATH))
+
+
 @app.get("/diagnostics", response_class=HTMLResponse)
 async def diagnostics_page(request: Request):
     """Server-rendered shell. JS fetches /api/scans + /api/scans/{id} to populate the funnel."""
@@ -751,6 +782,19 @@ async def run_scan(request: Request):
 
             posts = fetch_posts(subreddits, keywords, posts_per_sub, time_filter, emit)
             total_fetched = len(posts)
+            all_fetched_ids = [p["id"] for p in posts]
+
+            # Persist *every* fetched post so the diagnostics modal can show
+            # them later. Without this we'd lose VADER-dropped and LLM-zero
+            # post bodies after the scan ends. Best-effort — DB hiccups don't
+            # abort the scan.
+            if DB_ENABLED and posts and scan_id is not None:
+                try:
+                    for p in posts:
+                        db.upsert_post(p, db_path=DB_PATH)
+                    db.record_scan_posts(scan_id, all_fetched_ids, "fetched", db_path=DB_PATH)
+                except Exception as e:
+                    _log(emit, f"[scan] failed to persist fetched posts: {e}", "warn")
 
             # Skip posts already mined in earlier scans (saves LLM calls,
             # avoids dup-sighting churn on the UNIQUE(pain_point, post) constraint).
@@ -772,9 +816,28 @@ async def run_scan(request: Request):
                             "url": sp["url"],
                             "reason": "already_extracted",
                         })
+                    if scan_id is not None:
+                        try:
+                            db.record_scan_posts(scan_id, [sp["id"] for sp in skipped_already_mined], "skipped", db_path=DB_PATH)
+                        except Exception as e:
+                            _log(emit, f"[scan] failed to record skipped: {e}", "warn")
 
             filtered = filter_by_sentiment(posts, vader_threshold, filter_mode, emit)
             after_sentiment = len(filtered)
+
+            # Record VADER outcome per post: kept goes to LLM, dropped does not.
+            # Also persist the per-post VADER compound score so the modal can show it.
+            if DB_ENABLED and posts and scan_id is not None:
+                try:
+                    kept_ids = {p["id"] for p in filtered}
+                    dropped_ids = [p["id"] for p in posts if p["id"] not in kept_ids]
+                    db.record_scan_posts(scan_id, list(kept_ids), "vader_kept", db_path=DB_PATH)
+                    db.record_scan_posts(scan_id, dropped_ids, "vader_dropped", db_path=DB_PATH)
+                    for p in posts:
+                        if p.get("vader_compound") is not None:
+                            db.set_post_vader(p["id"], p["vader_compound"], db_path=DB_PATH)
+                except Exception as e:
+                    _log(emit, f"[scan] failed to record vader stages: {e}", "warn")
 
             if dry_run:
                 emit({"type": "stage", "stage": "llm", "msg": f"DRY RUN — skipping LLM extraction for {after_sentiment} posts"})
@@ -782,12 +845,22 @@ async def run_scan(request: Request):
             else:
                 results = extract_pain_points(filtered, model, emit)
 
+            # Record LLM outcome per post.
+            if DB_ENABLED and not dry_run and filtered and scan_id is not None:
+                try:
+                    pain_post_ids = {r["id"] for r in results if r.get("pain_points")}
+                    zero_ids = [p["id"] for p in filtered if p["id"] not in pain_post_ids]
+                    db.record_scan_posts(scan_id, list(pain_post_ids), "llm_pain", db_path=DB_PATH)
+                    db.record_scan_posts(scan_id, zero_ids, "llm_zero", db_path=DB_PATH)
+                except Exception as e:
+                    _log(emit, f"[scan] failed to record llm stages: {e}", "warn")
+
             # --- v2 persistence + dedup ---
             new_pp_count = 0
             matched_count = 0
             review_count = 0
             if DB_ENABLED and not dry_run and results:
-                counts = persist_and_dedup(results, emit)
+                counts = persist_and_dedup(results, emit, scan_id=scan_id)
                 new_pp_count = counts["new"]
                 matched_count = counts["matched"]
                 review_count = counts["review"]

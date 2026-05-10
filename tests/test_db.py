@@ -538,6 +538,136 @@ def test_get_last_subreddits_empty_when_no_scans(fresh_db):
     assert db.get_last_subreddits(db_path=fresh_db) == []
 
 
+# ---------- Per-stage post records (drives clickable funnel) ----------
+
+def test_init_db_creates_scan_posts_table(fresh_db):
+    import db
+    with db.get_db(fresh_db) as conn:
+        names = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+    assert "scan_posts" in names
+
+
+def test_sightings_table_has_dedup_action_and_scan_id(fresh_db):
+    """Additive migrations expose dedup_action + scan_id on sightings."""
+    import db
+    with db.get_db(fresh_db) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(sightings)")}
+    assert "dedup_action" in cols
+    assert "scan_id" in cols
+
+
+def _seed_scan_and_post(db_module, db_path, *, post_id="p1", subreddit="iot"):
+    """Helper: create a scan and a post, return (scan_id, post_id)."""
+    sid = db_module.create_scan({
+        "started_at": "2026-05-10T10:00:00+00:00",
+        "subreddits": [subreddit], "keywords": ["k"],
+        "posts_per_sub": 10, "time_filter": "week",
+        "vader_threshold": -0.3, "filter_mode": "compound",
+    }, db_path=db_path)
+    db_module.upsert_post({
+        "id": post_id, "subreddit": subreddit, "title": f"t {post_id}", "body": "b",
+        "score": 5, "num_comments": 1,
+        "url": f"https://reddit.com/r/{subreddit}/comments/{post_id}/x/",
+        "created_utc": "2026-05-10T09:00:00+00:00", "author": "u",
+        "vader_compound": -0.4,
+    }, db_path=db_path)
+    return sid, post_id
+
+
+def test_record_scan_posts_persists_one_row_per_post(fresh_db):
+    import db
+    sid, _ = _seed_scan_and_post(db, fresh_db, post_id="a")
+    db.upsert_post({"id": "b", "subreddit": "iot", "title": "t b", "body": "",
+                     "score": 0, "num_comments": 0,
+                     "url": "https://reddit.com/r/iot/comments/b/x/",
+                     "created_utc": None, "author": None, "vader_compound": None,
+                    }, db_path=fresh_db)
+    db.record_scan_posts(sid, ["a", "b"], "fetched", db_path=fresh_db)
+    rows = db.get_scan_posts(sid, "fetched", db_path=fresh_db)
+    ids = sorted(r["post_id"] for r in rows)
+    assert ids == ["a", "b"]
+    # Each row carries the joined post fields the modal needs.
+    assert all("title" in r and "subreddit" in r and "url" in r for r in rows)
+
+
+def test_record_scan_posts_is_idempotent(fresh_db):
+    """Composite PK (scan_id, post_id, stage) → re-recording the same triple is a no-op."""
+    import db
+    sid, pid = _seed_scan_and_post(db, fresh_db)
+    db.record_scan_posts(sid, [pid], "fetched", db_path=fresh_db)
+    db.record_scan_posts(sid, [pid], "fetched", db_path=fresh_db)
+    rows = db.get_scan_posts(sid, "fetched", db_path=fresh_db)
+    assert len(rows) == 1
+
+
+def test_record_scan_posts_same_post_multiple_stages(fresh_db):
+    """A post recorded at 'fetched' AND 'vader_dropped' is two distinct rows."""
+    import db
+    sid, pid = _seed_scan_and_post(db, fresh_db)
+    db.record_scan_posts(sid, [pid], "fetched", db_path=fresh_db)
+    db.record_scan_posts(sid, [pid], "vader_dropped", db_path=fresh_db)
+    assert len(db.get_scan_posts(sid, "fetched", db_path=fresh_db)) == 1
+    assert len(db.get_scan_posts(sid, "vader_dropped", db_path=fresh_db)) == 1
+
+
+def test_get_scan_posts_empty_for_unknown_stage(fresh_db):
+    import db
+    sid, pid = _seed_scan_and_post(db, fresh_db)
+    db.record_scan_posts(sid, [pid], "fetched", db_path=fresh_db)
+    assert db.get_scan_posts(sid, "vader_dropped", db_path=fresh_db) == []
+
+
+def test_add_sighting_accepts_scan_id_and_dedup_action(fresh_db, sample_embedding, embedding_to_bytes, now_iso):
+    """The two new optional kwargs surface as columns on the sighting row."""
+    import db
+    sid, pid = _seed_scan_and_post(db, fresh_db, post_id="x")
+    blob = embedding_to_bytes(sample_embedding)
+    pp_id = db.create_pain_point("p", "other", blob, now_iso, db_path=fresh_db)
+    db.add_sighting(pp_id, "x", {
+        "quote": None, "pain_text": "p", "severity": 3, "category": "other",
+        "affected_software": None, "product_idea": None,
+        "workaround": None, "existing_solutions": None, "wtp_signal": None,
+    }, extracted_at=now_iso, scan_id=sid, dedup_action="new", db_path=fresh_db)
+    with db.get_db(fresh_db) as conn:
+        row = dict(conn.execute(
+            "SELECT scan_id, dedup_action FROM sightings WHERE pain_point_id=?", (pp_id,)
+        ).fetchone())
+    assert row["scan_id"] == sid
+    assert row["dedup_action"] == "new"
+
+
+def test_get_scan_pain_sightings_filters_by_action(fresh_db, sample_embedding, embedding_to_bytes, now_iso):
+    """Returns sightings tagged to a scan, optionally filtered by dedup_action."""
+    import db
+    sid, _ = _seed_scan_and_post(db, fresh_db, post_id="p1")
+    db.upsert_post({"id": "p2", "subreddit": "iot", "title": "t2", "body": "",
+                     "score": 0, "num_comments": 0,
+                     "url": "https://reddit.com/r/iot/comments/p2/x/",
+                     "created_utc": None, "author": None, "vader_compound": None,
+                    }, db_path=fresh_db)
+    blob = embedding_to_bytes(sample_embedding)
+    pp_a = db.create_pain_point("a", "other", blob, now_iso, db_path=fresh_db)
+    pp_b = db.create_pain_point("b", "other", blob, now_iso, db_path=fresh_db)
+    sighting_skel = {"quote": None, "pain_text": "x", "severity": 3, "category": "other",
+                     "affected_software": None, "product_idea": None,
+                     "workaround": None, "existing_solutions": None, "wtp_signal": None}
+    db.add_sighting(pp_a, "p1", sighting_skel, extracted_at=now_iso,
+                    scan_id=sid, dedup_action="new", db_path=fresh_db)
+    db.add_sighting(pp_b, "p2", sighting_skel, extracted_at=now_iso,
+                    scan_id=sid, dedup_action="matched", db_path=fresh_db)
+
+    all_rows = db.get_scan_pain_sightings(sid, db_path=fresh_db)
+    assert len(all_rows) == 2
+    new_only = db.get_scan_pain_sightings(sid, dedup_action="new", db_path=fresh_db)
+    assert len(new_only) == 1
+    assert new_only[0]["pain_point_id"] == pp_a
+    matched_only = db.get_scan_pain_sightings(sid, dedup_action="matched", db_path=fresh_db)
+    assert len(matched_only) == 1
+    assert matched_only[0]["pain_point_id"] == pp_b
+
+
 # ---------- Solution-awareness aggregates on pain_points ----------
 #
 # We extract `existing_solutions`, `workaround`, `wtp_signal` per sighting.

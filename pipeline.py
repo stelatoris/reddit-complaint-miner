@@ -59,6 +59,7 @@ def persist_and_dedup(
     emit: Callable,
     db_path: str = db.DEFAULT_DB_PATH,
     embed_fn: Callable[[str], list[float]] | None = None,
+    scan_id: int | None = None,
 ) -> dict:
     """Walk extracted results, dedup each pain against existing pain_points,
     write posts/pain_points/sightings to the DB.
@@ -134,7 +135,10 @@ def persist_and_dedup(
                 }
                 try:
                     db.add_sighting(pid, post["id"], sighting,
-                                     extracted_at=now_iso, db_path=db_path)
+                                     extracted_at=now_iso,
+                                     scan_id=scan_id,
+                                     dedup_action=decision["action"],
+                                     db_path=db_path)
                     counts[decision["action"]] += 1
                 except sqlite3.IntegrityError:
                     _emit_log(

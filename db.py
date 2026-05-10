@@ -60,6 +60,8 @@ CREATE TABLE IF NOT EXISTS sightings (
     existing_solutions TEXT,
     wtp_signal TEXT,
     extracted_at TEXT NOT NULL,
+    scan_id INTEGER REFERENCES scans(id),
+    dedup_action TEXT,
     UNIQUE(pain_point_id, post_id)
 );
 
@@ -90,10 +92,25 @@ CREATE TABLE IF NOT EXISTS saved_subreddits (
     added_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS scan_posts (
+    scan_id INTEGER NOT NULL REFERENCES scans(id),
+    post_id TEXT NOT NULL REFERENCES posts(id),
+    stage TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (scan_id, post_id, stage)
+);
+
 CREATE INDEX IF NOT EXISTS idx_sightings_pain_point ON sightings(pain_point_id);
 CREATE INDEX IF NOT EXISTS idx_sightings_post ON sightings(post_id);
 CREATE INDEX IF NOT EXISTS idx_pain_points_status ON pain_points(status);
 CREATE INDEX IF NOT EXISTS idx_posts_url ON posts(url);
+CREATE INDEX IF NOT EXISTS idx_scan_posts_scan_stage ON scan_posts(scan_id, stage);
+"""
+
+# Indexes that depend on migration-added columns. Created AFTER the migration
+# step in init_db so they don't fail on legacy DBs.
+_POST_MIGRATION_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_sightings_scan ON sightings(scan_id);
 """
 
 # Whitelist of columns we allow callers to sort by, mapped to their SQL expression.
@@ -129,15 +146,27 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
         conn.executescript(_SCHEMA)
         # Additive migrations for scans funnel columns. Idempotent.
         existing = {row[1] for row in conn.execute("PRAGMA table_info(scans)")}
-        migrations = [
+        scan_migrations = [
             ("posts_skipped_already_mined", "INTEGER DEFAULT 0"),
             ("llm_posts_in", "INTEGER DEFAULT 0"),
             ("llm_posts_with_pain", "INTEGER DEFAULT 0"),
             ("review_sightings", "INTEGER DEFAULT 0"),
         ]
-        for col, decl in migrations:
+        for col, decl in scan_migrations:
             if col not in existing:
                 conn.execute(f"ALTER TABLE scans ADD COLUMN {col} {decl}")
+        # Additive migrations for sightings — track which scan produced a sighting
+        # and whether the dedup classified it as new / matched / review.
+        sighting_cols = {row[1] for row in conn.execute("PRAGMA table_info(sightings)")}
+        sighting_migrations = [
+            ("scan_id", "INTEGER REFERENCES scans(id)"),
+            ("dedup_action", "TEXT"),
+        ]
+        for col, decl in sighting_migrations:
+            if col not in sighting_cols:
+                conn.execute(f"ALTER TABLE sightings ADD COLUMN {col} {decl}")
+        # Indexes that depend on migration-added cols.
+        conn.executescript(_POST_MIGRATION_INDEXES)
         conn.commit()
 
 
@@ -154,6 +183,15 @@ def get_db(db_path: str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
 
 
 # ---------- Posts ----------
+
+def set_post_vader(post_id: str, compound: float, db_path: str = DEFAULT_DB_PATH) -> None:
+    """Update vader_compound on an existing post. Posts are upserted at fetch
+    time (before VADER runs), so this fills in the score after the fact so the
+    diagnostics modal can show it."""
+    with get_db(db_path) as conn:
+        conn.execute("UPDATE posts SET vader_compound = ? WHERE id = ?", (compound, post_id))
+        conn.commit()
+
 
 def upsert_post(post: dict, db_path: str = DEFAULT_DB_PATH) -> bool:
     """Insert post; return True if newly inserted, False if URL already exists.
@@ -341,18 +379,23 @@ def add_sighting(
     post_id: str,
     sighting_data: dict,
     extracted_at: str,
+    scan_id: int | None = None,
+    dedup_action: str | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> None:
     """Insert a sighting row. FK enforcement raises if pain_point or post is missing.
-    UNIQUE(pain_point_id, post_id) raises IntegrityError on duplicate."""
+    UNIQUE(pain_point_id, post_id) raises IntegrityError on duplicate.
+
+    `scan_id` and `dedup_action` are optional — old call sites that don't pass
+    them get NULL, which is fine for backward compatibility."""
     with get_db(db_path) as conn:
         conn.execute(
             """
             INSERT INTO sightings
               (pain_point_id, post_id, quote, pain_text, severity, category,
                affected_software, product_idea, workaround, existing_solutions,
-               wtp_signal, extracted_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               wtp_signal, extracted_at, scan_id, dedup_action)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 pain_point_id,
@@ -367,9 +410,104 @@ def add_sighting(
                 sighting_data.get("existing_solutions"),
                 sighting_data.get("wtp_signal"),
                 extracted_at,
+                scan_id,
+                dedup_action,
             ),
         )
         conn.commit()
+
+
+# ---------- Per-stage post tracking (drives clickable funnel modal) ----------
+
+# Stages we record. Reflected in tests + UI; keep in sync with diagnostics.html.
+SCAN_STAGES = (
+    "fetched", "skipped",
+    "vader_kept", "vader_dropped",
+    "llm_zero", "llm_pain",
+)
+
+
+def record_scan_posts(
+    scan_id: int,
+    post_ids: list[str],
+    stage: str,
+    db_path: str = DEFAULT_DB_PATH,
+) -> None:
+    """Insert (scan_id, post_id, stage) rows, ignoring dupes (composite PK).
+
+    Caller is responsible for upserting the posts to the `posts` table first
+    so the FK on post_id holds.
+    """
+    if not post_ids:
+        return
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    rows = [(scan_id, pid, stage, now) for pid in post_ids]
+    with get_db(db_path) as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO scan_posts (scan_id, post_id, stage, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+
+
+def get_scan_posts(scan_id: int, stage: str, db_path: str = DEFAULT_DB_PATH) -> list[dict]:
+    """Return posts at a given stage of a scan, joined to the posts table.
+
+    Each row carries the post fields the modal needs: title, subreddit, url,
+    score, num_comments, body, author, vader_compound, created_utc.
+    """
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                sp.post_id, sp.stage, sp.created_at AS recorded_at,
+                p.subreddit, p.title, p.body, p.score, p.num_comments,
+                p.url, p.created_utc, p.author, p.vader_compound
+            FROM scan_posts sp
+            JOIN posts p ON p.id = sp.post_id
+            WHERE sp.scan_id = ? AND sp.stage = ?
+            ORDER BY p.score DESC, p.num_comments DESC
+            """,
+            (scan_id, stage),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_scan_pain_sightings(
+    scan_id: int,
+    dedup_action: str | None = None,
+    db_path: str = DEFAULT_DB_PATH,
+) -> list[dict]:
+    """Return sightings produced during a scan, joined to pain_points + posts.
+
+    Used by the funnel modal for "Total pains / new / matched / review" stages.
+    Filter by dedup_action ('new' | 'matched' | 'review') to scope to one bucket.
+    """
+    sql = """
+        SELECT
+            s.id AS sighting_id, s.pain_point_id, s.post_id,
+            s.quote, s.pain_text, s.severity, s.category,
+            s.affected_software, s.product_idea, s.workaround,
+            s.existing_solutions, s.wtp_signal, s.extracted_at,
+            s.dedup_action,
+            pp.canonical_text, pp.first_seen,
+            p.title AS post_title, p.subreddit, p.url,
+            p.score AS post_score, p.num_comments
+        FROM sightings s
+        JOIN pain_points pp ON pp.id = s.pain_point_id
+        JOIN posts p ON p.id = s.post_id
+        WHERE s.scan_id = ?
+    """
+    params: list = [scan_id]
+    if dedup_action is not None:
+        sql += " AND s.dedup_action = ?"
+        params.append(dedup_action)
+    sql += " ORDER BY s.extracted_at DESC"
+    with get_db(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---------- Scans ----------

@@ -130,6 +130,73 @@
 
     .empty { color: var(--text-dim); font-style: italic; padding: 1rem 0; }
 
+    /* Stages are clickable rows. Hover hints affordance. */
+    .stage.clickable { cursor: pointer; padding: 0.15rem 0; border-radius: 4px; transition: background 0.12s; }
+    .stage.clickable:hover { background: var(--surface2); }
+    .stage.clickable:hover .stage-label { color: var(--text); }
+    .stage.disabled { opacity: 0.5; }
+
+    /* Modal */
+    .modal-backdrop {
+      display: none;
+      position: fixed; inset: 0;
+      background: rgba(0,0,0,0.65);
+      z-index: 100;
+      align-items: flex-start;
+      justify-content: center;
+      padding: 4rem 1.5rem 2rem;
+      overflow-y: auto;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      width: 100%;
+      max-width: 900px;
+      padding: 1.5rem 1.75rem;
+      position: relative;
+      box-shadow: 0 16px 48px rgba(0,0,0,0.5);
+    }
+    .modal h2 { font-size: 1.05rem; font-weight: 600; color: var(--accent); margin-bottom: 0.4rem; }
+    .modal .modal-meta { font-size: 0.78rem; color: var(--text-dim); margin-bottom: 1rem; }
+    .modal .close-btn {
+      position: absolute; top: 0.6rem; right: 0.85rem;
+      background: transparent; border: none; color: var(--text-dim);
+      font-size: 1.6rem; cursor: pointer; line-height: 1;
+    }
+    .modal .close-btn:hover { color: var(--text); }
+    .modal .empty { color: var(--text-dim); font-style: italic; padding: 1rem 0; text-align: center; }
+
+    .item-card {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 0.7rem 0.9rem;
+      margin-bottom: 0.55rem;
+    }
+    .item-card .src { font-size: 0.78rem; color: var(--text-dim); margin-bottom: 0.3rem; }
+    .item-card .src a { color: var(--blue); text-decoration: none; }
+    .item-card .src a:hover { text-decoration: underline; }
+    .item-card .title { font-size: 0.92rem; color: var(--text); font-weight: 500; margin-bottom: 0.35rem; }
+    .item-card .body { font-size: 0.82rem; color: var(--text-dim); white-space: pre-wrap; max-height: 7em; overflow: hidden; position: relative; }
+    .item-card .body::after {
+      content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 1.5em;
+      background: linear-gradient(transparent, var(--surface2));
+      pointer-events: none;
+    }
+    .item-card .vader { font-variant-numeric: tabular-nums; font-size: 0.75rem; color: var(--text-dim); margin-top: 0.4rem; }
+    .item-card .vader .neg { color: var(--red); }
+    .item-card .pain-text {
+      font-size: 0.86rem; color: var(--text); margin-bottom: 0.3rem;
+    }
+    .item-card .canonical {
+      font-size: 0.75rem; color: var(--text-dim);
+      margin-bottom: 0.4rem; padding-left: 0.5rem; border-left: 2px solid var(--border);
+    }
+    .item-card .sighting-extras { font-size: 0.76rem; color: var(--text-dim); margin-top: 0.35rem; line-height: 1.5; }
+    .item-card .sighting-extras strong { color: var(--text-dim); font-weight: 500; }
+
     /* Drop-rate callouts */
     .alerts { display: flex; flex-direction: column; gap: 0.45rem; margin-bottom: 1.25rem; }
     .alert {
@@ -161,6 +228,16 @@
       <div class="meta" id="latestMeta">Loading…</div>
       <div class="alerts" id="alerts"></div>
       <div class="funnel" id="funnel"></div>
+    </div>
+
+    <!-- Stage detail modal -->
+    <div class="modal-backdrop" id="stageModal" onclick="if(event.target===this) closeStageModal()">
+      <div class="modal">
+        <button class="close-btn" onclick="closeStageModal()">×</button>
+        <h2 id="stageTitle">…</h2>
+        <div class="modal-meta" id="stageMeta"></div>
+        <div id="stageBody"></div>
+      </div>
     </div>
 
     <div class="panel">
@@ -200,10 +277,13 @@
       return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
     }
 
-    function renderStage(label, count, total, kind) {
+    function renderStage(label, count, total, kind, clickKey) {
       const widthPct = total > 0 ? Math.max(2, Math.round((count / total) * 100)) : 0;
+      const clickable = clickKey && count > 0;
+      const cls = clickable ? 'stage clickable' : (clickKey ? 'stage disabled' : 'stage');
+      const onClick = clickable ? `onclick="openStageModal('${clickKey}', ${JSON.stringify(label).replace(/"/g, '&quot;')})"` : '';
       return `
-        <div class="stage">
+        <div class="${cls}" ${onClick}>
           <div class="stage-label">${label}</div>
           <div class="stage-bar ${kind}"><div class="fill" style="width:${widthPct}%"></div></div>
           <div class="stage-count">${fmt(count)}</div>
@@ -229,18 +309,20 @@
         `r/${(scan.subreddits || []).join(', r/')} · ${scan.filter_mode} ≥ ${scan.vader_threshold} · ${scan.time_filter}`;
       $('latestMeta').innerHTML = meta;
 
+      // Stash scan id so the click handlers know what to fetch.
+      window.currentScanId = scan.id;
       const html = [
-        renderStage('Fetched from Reddit', fetched, fetched, 'kept'),
-        renderStage('Skipped (already mined)', skipped, fetched, 'skipped'),
-        renderStage('Into VADER', intoVader, fetched, 'kept'),
-        renderStage('Dropped by VADER', droppedByVader, fetched, 'dropped'),
-        renderStage('Sent to LLM', llmIn, fetched, 'kept'),
-        renderStage('LLM returned 0 pains', llmZero, fetched, 'dropped'),
-        renderStage('LLM returned ≥1 pain', llmWithPain, fetched, 'kept'),
-        renderStage('Total pain points extracted', pains, fetched, 'kept'),
-        renderStage('… new pain points', newPP, pains, 'kept'),
-        renderStage('… matched to existing', matched, pains, 'kept'),
-        renderStage('… review zone (0.55–0.70)', review, pains, 'skipped'),
+        renderStage('Fetched from Reddit',         fetched,        fetched, 'kept',    'stage:fetched'),
+        renderStage('Skipped (already mined)',     skipped,        fetched, 'skipped', 'stage:skipped'),
+        renderStage('Into VADER',                  intoVader,      fetched, 'kept',    'stage:into_vader'),
+        renderStage('Dropped by VADER',            droppedByVader, fetched, 'dropped', 'stage:vader_dropped'),
+        renderStage('Sent to LLM',                 llmIn,          fetched, 'kept',    'stage:vader_kept'),
+        renderStage('LLM returned 0 pains',        llmZero,        fetched, 'dropped', 'stage:llm_zero'),
+        renderStage('LLM returned ≥1 pain',        llmWithPain,    fetched, 'kept',    'stage:llm_pain'),
+        renderStage('Total pain points extracted', pains,          fetched, 'kept',    'pains:all'),
+        renderStage('… new pain points',           newPP,          pains,   'kept',    'pains:new'),
+        renderStage('… matched to existing',       matched,        pains,   'kept',    'pains:matched'),
+        renderStage('… review zone (0.55–0.70)',   review,         pains,   'skipped', 'pains:review'),
       ].join('');
       $('funnel').innerHTML = html;
 
@@ -306,6 +388,108 @@
       if (!r.ok) return;
       renderFunnel(await r.json());
       window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    // ---------- Stage detail modal ----------
+
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function closeStageModal() { $('stageModal').classList.remove('open'); }
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') closeStageModal(); });
+
+    function renderPostCard(p) {
+      const vader = p.vader_compound != null
+        ? `<div class="vader">VADER compound: <strong>${p.vader_compound.toFixed(3)}</strong></div>`
+        : '';
+      const body = p.body
+        ? `<div class="body">${escapeHtml(String(p.body).slice(0, 600))}</div>`
+        : '';
+      return `
+        <div class="item-card">
+          <div class="src">
+            r/${escapeHtml(p.subreddit)} · ↑${p.score ?? 0} · ${p.num_comments ?? 0}c ·
+            <a href="${escapeHtml(p.url)}" target="_blank" rel="noopener">open on Reddit</a>
+          </div>
+          <div class="title">${escapeHtml(p.title)}</div>
+          ${body}
+          ${vader}
+        </div>`;
+    }
+
+    function renderSightingCard(s) {
+      const extras = [];
+      if (s.workaround)         extras.push(`<div><strong>Workaround:</strong> ${escapeHtml(s.workaround)}</div>`);
+      if (s.existing_solutions) extras.push(`<div><strong>Existing solutions:</strong> ${escapeHtml(s.existing_solutions)}</div>`);
+      if (s.wtp_signal)         extras.push(`<div><strong>WTP signal:</strong> ${escapeHtml(s.wtp_signal)}</div>`);
+      if (s.product_idea)       extras.push(`<div><strong>Product idea:</strong> ${escapeHtml(s.product_idea)}</div>`);
+      const action = s.dedup_action ? `<span style="color:var(--text-dim);">[${escapeHtml(s.dedup_action)}]</span>` : '';
+      return `
+        <div class="item-card">
+          <div class="src">
+            ${action} r/${escapeHtml(s.subreddit)} · ↑${s.post_score ?? 0} · ${s.num_comments ?? 0}c ·
+            <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener">${escapeHtml(s.post_title || 'post')}</a>
+          </div>
+          <div class="pain-text">${escapeHtml(s.pain_text)}</div>
+          <div class="canonical">canonical pain: ${escapeHtml(s.canonical_text)}</div>
+          <div class="vader">[${escapeHtml(s.category)} · severity ${s.severity}/5]</div>
+          ${extras.length ? `<div class="sighting-extras">${extras.join('')}</div>` : ''}
+        </div>`;
+    }
+
+    async function fetchStage(scanId, stage) {
+      const r = await fetch(`/api/scans/${scanId}/stage/${stage}`);
+      if (!r.ok) return [];
+      return r.json();
+    }
+    async function fetchPains(scanId, action) {
+      const url = action === 'all'
+        ? `/api/scans/${scanId}/pains`
+        : `/api/scans/${scanId}/pains/${action}`;
+      const r = await fetch(url);
+      if (!r.ok) return [];
+      return r.json();
+    }
+
+    async function openStageModal(key, label) {
+      const scanId = window.currentScanId;
+      if (scanId == null) return;
+      $('stageModal').classList.add('open');
+      $('stageTitle').textContent = label;
+      $('stageMeta').textContent = `Scan #${scanId}`;
+      $('stageBody').innerHTML = '<div class="empty">Loading…</div>';
+
+      const [kind, name] = key.split(':');
+      let items = [];
+      let render;
+      try {
+        if (kind === 'stage') {
+          if (name === 'into_vader') {
+            // Derived stage: union of vader_kept + vader_dropped.
+            const [a, b] = await Promise.all([
+              fetchStage(scanId, 'vader_kept'),
+              fetchStage(scanId, 'vader_dropped'),
+            ]);
+            items = a.concat(b);
+          } else {
+            items = await fetchStage(scanId, name);
+          }
+          render = renderPostCard;
+        } else if (kind === 'pains') {
+          items = await fetchPains(scanId, name);
+          render = renderSightingCard;
+        }
+      } catch (e) {
+        $('stageBody').innerHTML = `<div class="empty">Error: ${escapeHtml(e.message)}</div>`;
+        return;
+      }
+      if (!items.length) {
+        $('stageBody').innerHTML = '<div class="empty">No items captured for this stage. (Older scans may not have per-post detail — re-run a scan to populate.)</div>';
+        return;
+      }
+      $('stageMeta').textContent = `Scan #${scanId} · ${items.length} item${items.length === 1 ? '' : 's'}`;
+      $('stageBody').innerHTML = items.map(render).join('');
     }
 
     (async () => {

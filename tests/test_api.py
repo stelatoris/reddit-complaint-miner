@@ -375,6 +375,83 @@ def test_diagnostics_html_renders(api_client):
     assert "Diagnostics" in r.text or "diagnostics" in r.text
 
 
+def test_get_scan_stage_returns_posts_at_that_stage(api_client):
+    """GET /api/scans/{id}/stage/{stage} returns posts the modal should show."""
+    import db
+    client, db_path = api_client
+    sid = db.create_scan({
+        "started_at": "2026-05-10T10:00:00+00:00",
+        "subreddits": ["iot"], "keywords": ["k"],
+        "posts_per_sub": 10, "time_filter": "week",
+        "vader_threshold": -0.3, "filter_mode": "compound",
+    }, db_path=db_path)
+    db.upsert_post({"id": "post_a", "subreddit": "iot", "title": "fetched A", "body": "x",
+                     "score": 5, "num_comments": 1,
+                     "url": "https://reddit.com/r/iot/comments/post_a/x/",
+                     "created_utc": None, "author": "u", "vader_compound": -0.4,
+                    }, db_path=db_path)
+    db.record_scan_posts(sid, ["post_a"], "fetched", db_path=db_path)
+
+    r = client.get(f"/api/scans/{sid}/stage/fetched")
+    assert r.status_code == 200
+    body = r.json()
+    assert len(body) == 1
+    assert body[0]["post_id"] == "post_a"
+    assert body[0]["title"] == "fetched A"
+
+    # Empty stage → empty list, not 404.
+    r = client.get(f"/api/scans/{sid}/stage/llm_zero")
+    assert r.status_code == 200
+    assert r.json() == []
+
+
+def test_get_scan_stage_rejects_unknown_stage(api_client):
+    client, _ = api_client
+    r = client.get("/api/scans/1/stage/nonsense")
+    assert r.status_code == 400
+
+
+def test_get_scan_pains_returns_sightings_filtered_by_action(api_client):
+    """GET /api/scans/{id}/pains and /api/scans/{id}/pains/{action} both work."""
+    import db
+    client, db_path = api_client
+    sid = db.create_scan({
+        "started_at": "2026-05-10T10:00:00+00:00",
+        "subreddits": ["iot"], "keywords": ["k"],
+        "posts_per_sub": 10, "time_filter": "week",
+        "vader_threshold": -0.3, "filter_mode": "compound",
+    }, db_path=db_path)
+    db.upsert_post({"id": "p1", "subreddit": "iot", "title": "t1", "body": "",
+                     "score": 1, "num_comments": 0,
+                     "url": "https://reddit.com/r/iot/comments/p1/x/",
+                     "created_utc": None, "author": None, "vader_compound": None,
+                    }, db_path=db_path)
+    from embeddings import embedding_to_bytes
+    blob = embedding_to_bytes([0.1] * 384)
+    pp = db.create_pain_point("a pain", "other", blob, "2026-05-10T10:00:00+00:00", db_path=db_path)
+    db.add_sighting(pp, "p1", {
+        "quote": None, "pain_text": "x", "severity": 3, "category": "other",
+        "affected_software": None, "product_idea": None,
+        "workaround": None, "existing_solutions": None, "wtp_signal": None,
+    }, extracted_at="2026-05-10T10:00:01+00:00",
+       scan_id=sid, dedup_action="new", db_path=db_path)
+
+    r = client.get(f"/api/scans/{sid}/pains")
+    assert r.status_code == 200
+    assert len(r.json()) == 1
+    r = client.get(f"/api/scans/{sid}/pains/new")
+    assert r.status_code == 200
+    assert len(r.json()) == 1
+    r = client.get(f"/api/scans/{sid}/pains/matched")
+    assert r.json() == []
+
+
+def test_get_scan_pains_rejects_unknown_action(api_client):
+    client, _ = api_client
+    r = client.get("/api/scans/1/pains/nonsense")
+    assert r.status_code == 400
+
+
 # ---------- Saved subreddits API ----------
 
 def test_saved_subreddits_empty(api_client):
