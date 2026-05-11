@@ -1,8 +1,10 @@
 # Reddit Complaint Miner
 
-A personal tool for continuous pain-point discovery. Scans Reddit for complaints, extracts pain points with an LLM, deduplicates them semantically across scans, and surfaces the most promising product opportunities through a local web UI.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> Not a product. No auth, no multi-user, no hosted version. Run it on your laptop, point it at the subreddits you care about.
+A continuous pain-point discovery tool. Scans Reddit for complaints, extracts pain points with an LLM, deduplicates them semantically across scans, and surfaces the most promising product opportunities through a local web UI.
+
+Built as a personal product-discovery tool — single-user, no auth, no hosted version. Runs on your laptop against the subreddits you care about. MIT-licensed; fork and adapt freely.
 
 ---
 
@@ -140,6 +142,12 @@ Living docs are in `docs/`:
 - `decisions/` — architectural choices with reasoning
 - `quirks/` — non-obvious external behavior (Reddit Cloudflare detection, sentence-transformers paraphrase ceiling, multi-word keyword quoting)
 - `recipes/` — verified procedures (TDD loop)
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE). You can use, modify, and redistribute this freely; just keep the copyright notice.
 
 ---
 
